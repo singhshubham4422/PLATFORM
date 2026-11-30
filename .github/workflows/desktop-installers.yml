@@ -140,7 +140,7 @@ jobs:
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
           echo 'Extracting RPM.'
-          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm --quiet)
+          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm)
           APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
           RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
           for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
