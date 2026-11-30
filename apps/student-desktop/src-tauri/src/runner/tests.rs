@@ -285,7 +285,7 @@ mod probe {
     }
 
     #[test]
-    fn minimal_env_isolates_zig_local_cache() {
+    fn minimal_env_isolates_both_zig_caches_per_run() {
         let mut rt = runtime("runner_probe.exe", &["env"]);
         rt.env = vec![
             ("ZIG_GLOBAL_CACHE_DIR".into(), r"C:\shared\zig".into()),
@@ -310,16 +310,43 @@ mod probe {
         );
         let out = r.tests[0].stdout.clone().unwrap_or_default();
         assert!(
-            out.contains("ZIG_GLOBAL_CACHE_DIR=C:\\shared\\zig"),
-            "global cache missing: {out}"
+            !out.contains("ZIG_GLOBAL_CACHE_DIR=C:\\shared\\zig"),
+            "shared global cache still visible: {out}"
         );
         assert!(
             !out.contains("ZIG_LOCAL_CACHE_DIR=C:\\shared\\zig"),
             "local cache still shared: {out}"
         );
         assert!(
-            out.contains("zig-local"),
-            "local cache not isolated to work dir: {out}"
+            out.contains("zig-local") && out.contains("zig-global"),
+            "Zig caches not isolated to work dir: {out}"
         );
+    }
+
+    #[test]
+    fn student_can_write_only_a_disposable_per_run_zig_cache() {
+        let mut rt = runtime("runner_probe.exe", &["cache-poison"]);
+        rt.env = vec![("ZIG_GLOBAL_CACHE_DIR".into(), r"C:\shared\zig".into())];
+        let work = tempfile::tempdir().unwrap();
+
+        for _ in 0..2 {
+            let r = run_tests(
+                &spec(
+                    vec![case("cache", "", "clean", false)],
+                    Mode::Run,
+                    2000,
+                    256,
+                    64,
+                ),
+                &rt,
+                work.path(),
+            );
+            assert_eq!(r.tests[0].verdict, "ACCEPTED");
+            assert_eq!(
+                r.tests[0].stdout.as_deref().map(str::trim_end),
+                Some("clean")
+            );
+        }
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
     }
 }

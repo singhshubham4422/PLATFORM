@@ -35,6 +35,16 @@ fn main() {
                 println!("{k}={v}");
             }
         }
+        Some("cache-poison") => {
+            let cache =
+                std::env::var_os("ZIG_GLOBAL_CACHE_DIR").expect("isolated Zig cache is set");
+            let cache = std::path::PathBuf::from(cache);
+            std::fs::create_dir_all(&cache).expect("create isolated Zig cache");
+            let marker = cache.join("student-poison-marker");
+            let existed = marker.exists();
+            std::fs::write(marker, b"student-controlled").expect("write cache marker");
+            println!("{}", if existed { "poisoned" } else { "clean" });
+        }
         Some("children") => loop {
             let exe = std::env::current_exe().unwrap();
             let _ = Command::new(exe).arg("sleep").spawn();

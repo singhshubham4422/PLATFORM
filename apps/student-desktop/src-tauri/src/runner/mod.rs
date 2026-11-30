@@ -146,13 +146,18 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path) {
         .env("USERPROFILE", work)
         .env("LANG", "C.UTF-8")
         .env("PYTHONIOENCODING", "utf-8")
-        .envs(rt.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    if rt
-        .env
-        .iter()
-        .any(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR" || k == "ZIG_LOCAL_CACHE_DIR")
-    {
-        command.env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
+        .envs(
+            rt.env
+                .iter()
+                .filter(|(k, _)| k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+    // Zig's global cache is writable state too. Keep both caches inside this run's
+    // disposable work directory so later student runs cannot consume poisoned entries.
+    if rt.env.iter().any(|(k, _)| k.starts_with("ZIG_")) {
+        command
+            .env("ZIG_GLOBAL_CACHE_DIR", work.join("zig-global"))
+            .env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
     }
     command
         .current_dir(work)
