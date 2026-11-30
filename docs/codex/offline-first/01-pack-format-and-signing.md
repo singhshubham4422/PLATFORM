@@ -10,7 +10,7 @@ One shared, dependency-light package that **creates, signs, reads and verifies**
 
 ## Read first
 - `packages/language-config/{index.js,index.d.ts,package.json,index.test.mjs}`: copy this package's style (plain ESM + `.d.ts`, `node --test`, no build step).
-- `content/j-platform-question-bank/questions.json`: `meta` + `questions[]` with `slug, title, difficulty (Beginner|Easy|Medium|Hard), category, description, constraints, starterCode, solutionCode, language, testCases[{input, expectedOutput, isHidden}]`.
+- `.local/j-platform-question-bank/questions.json`: `meta` + `questions[]` with `slug, title, difficulty (Beginner|Easy|Medium|Hard), category, description, constraints, starterCode, solutionCode, language, testCases[{input, expectedOutput, isHidden}]`.
 - `content/j-platform-question-bank/J_PLATFORM_THIRD_PARTY_NOTICES.md`.
 - `apps/api/src/db/schema/unified.ts` (`coursePackages`), for awareness only.
 
@@ -56,7 +56,7 @@ Nothing else.
    - `lang-index --entries <glob or dir> --out <dir> --seed <file>`: writes `index.json` and `index.json.sig`.
    - `course-pack --source <source.json> --out <dir> --seed <file> [--encrypt-key <file> --key-id <uuid>]`.
    - `verify --file <path> --sig <path> --pub <file|b64> [--kind lang-index|pack]`: exits 0 if valid, 1 otherwise, and prints the error code.
-   - `import-jplatform --in content/j-platform-question-bank/questions.json --out <source.json> --course-id <uuid> --version <n> --title <text>`:
+   - `import-jplatform --in .local/j-platform-question-bank/questions.json --out <source.json> --course-id <uuid> --version <n> --title <text>`:
      - Map each question to the C5 source shape. Use a UUID v5-style **deterministic** ID from the slug with a fixed namespace constant in code, so re-imports keep IDs.
      - Difficulty mapping: `Beginner` and `Easy` → `EASY`, `Medium` → `MEDIUM`, `Hard` → `HARD`.
      - `topics = [category slug]`, points 10/20/30 by difficulty, order as in the file.
@@ -95,7 +95,7 @@ Nothing else.
 ```
 pnpm --filter @platform/pack-format test
 node packages/pack-format/bin/pack-builder.mjs keygen --role pack --out .local/keys
-node packages/pack-format/bin/pack-builder.mjs import-jplatform --in content/j-platform-question-bank/questions.json --out .local/packs/jbank-source.json --course-id 7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01 --version 1 --title "Java Practice (imported, unreviewed)"
+node packages/pack-format/bin/pack-builder.mjs import-jplatform --in .local/j-platform-question-bank/questions.json --out .local/packs/jbank-source.json --course-id 7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01 --version 1 --title "Java Practice (imported, unreviewed)"
 node packages/pack-format/bin/pack-builder.mjs course-pack --source .local/packs/jbank-source.json --out .local/packs --seed .local/keys/pack.seed
 node packages/pack-format/bin/pack-builder.mjs verify --file .local/packs/<courseId>/1.lpack --sig .local/packs/<courseId>/1.lpack.sig --pub .local/keys/pack.pub --kind pack
 ```

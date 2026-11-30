@@ -33,7 +33,7 @@
 | `pnpm --filter @platform/pack-format lint` | Verified — JavaScript syntax checks passed. |
 | `pnpm --filter @platform/pack-format test` | Verified — 10 passed, 0 failed. |
 | `node packages/pack-format/bin/pack-builder.mjs keygen --role pack --out .local/keys` | Verified — generated local key files; only the public key was printed. |
-| `node packages/pack-format/bin/pack-builder.mjs import-jplatform --in content/j-platform-question-bank/questions.json --out .local/packs/jbank-source.json --course-id 7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01 --version 1 --title "Java Practice (imported, unreviewed)"` | Verified — wrote 240 questions. |
+| `node packages/pack-format/bin/pack-builder.mjs import-jplatform --in .local/j-platform-question-bank/questions.json --out .local/packs/jbank-source.json --course-id 7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01 --version 1 --title "Java Practice (imported, unreviewed)"` | Verified — wrote 240 questions. |
 | `node packages/pack-format/bin/pack-builder.mjs course-pack --source .local/packs/jbank-source.json --out .local/packs --seed .local/keys/pack.seed` | Verified — wrote the `.lpack`. |
 | `node packages/pack-format/bin/pack-builder.mjs verify --file .local/packs/7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01/1.lpack --sig .local/packs/7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01/1.lpack.sig --pub .local/keys/pack.pub --kind pack` | Verified — `OK`. |
 

@@ -26,7 +26,7 @@ This records what was actually done. It is not a completion claim.
 ## Recovery
 - The full J_Platform git repo was found at `C:\Users\sshub\Music\J_Platform` (clean, `main` @ 7360b2c). It was left untouched.
 - The workspace `J_Platform/` copy was a strict subset of that repo (admin/, client config, README). It was removed after comparison.
-- Imported: 240 Java questions with visible and hidden tests → `content/j-platform-question-bank/questions.json`. They are seeded as platform practice questions marked `IMPORTED_UNREVIEWED`. Ideas from the J activity tracker and language registry were rebuilt in TypeScript; no J source files were copied.
+- Imported: 240 Java questions with visible and hidden tests → `.local/j-platform-question-bank/questions.json`. They are seeded as platform practice questions marked `IMPORTED_UNREVIEWED`. Ideas from the J activity tracker and language registry were rebuilt in TypeScript; no J source files were copied.
 - Pre-merge backup: `C:\Users\sshub\Videos\Platform_premerge_backup_2026-11-20.tar.gz`.
 
 ## Earlier implementation-session snapshot (superseded where it conflicts with the continuation above)

@@ -71,15 +71,15 @@ test('readPack rejects extra archive entries and oversized entries',async()=>{
     const sig=await signDetached(raw,kp.seedB64); await assert.rejects(readPack(raw,{publicKeyB64:kp.publicKeyB64,sigB64:sig}),/UNSAFE_ARCHIVE/);
   }
 });
-test('J-platform import CLI emits 240 deterministic questions without reference solutions',async()=>{
+test('J-platform import CLI emits deterministic synthetic fixture questions without reference solutions',async()=>{
   const tmp=await mkdtemp(path.join(os.tmpdir(),'pack-import-')); try {
-    const root=path.resolve(import.meta.dirname,'../../..'); const out=path.join(tmp,'source.json'); const args=[path.join(root,'packages/pack-format/bin/pack-builder.mjs'),'import-jplatform','--in',path.join(root,'content/j-platform-question-bank/questions.json'),'--out',out,'--course-id','7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01','--version','1','--title','Practice'];
+    const root=path.resolve(import.meta.dirname,'../../..'); const out=path.join(tmp,'source.json'); const args=[path.join(root,'packages/pack-format/bin/pack-builder.mjs'),'import-jplatform','--in',path.join(root,'packages/pack-format/test/fixtures/jbank-synthetic.json'),'--out',out,'--course-id','7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01','--version','1','--title','Practice'];
     assert.equal(spawnSync(process.execPath,args,{encoding:'utf8',cwd:root}).status,0); const one=await readFile(out,'utf8'); assert.equal(spawnSync(process.execPath,args,{encoding:'utf8',cwd:root}).status,0); const two=await readFile(out,'utf8'); assert.equal(one,two);
-    const obj=JSON.parse(one); assert.equal(obj.questions.length,240); assert.ok(obj.questions.every(q=>q.visibleTests.length>0)); assert.ok(!one.includes('solutionCode')); assert.equal(typeof obj.assetsNotice,'string');
+    const obj=JSON.parse(one); assert.equal(obj.questions.length,2); assert.ok(obj.questions.every(q=>q.visibleTests.length>0)); assert.ok(!one.includes('solutionCode')); assert.equal(typeof obj.assetsNotice,'string');
     const { publicKeyB64, seedB64 }=await generateKeyPair(); const source=JSON.parse(one); const built=await buildPack(source);
     assert.ok(built.manifest.files.some(f=>f.path==='assets/NOTICE.md'));
     assert.ok(!Object.keys(unzipSync(built.bytes)).some(f=>f.includes('solution')));
-    const signed=await signDetached(built.bytes,seedB64); const parsed=await readPack(built.bytes,{publicKeyB64,sigB64:signed}); assert.equal(parsed.questions.size,240);
+    const signed=await signDetached(built.bytes,seedB64); const parsed=await readPack(built.bytes,{publicKeyB64,sigB64:signed}); assert.equal(parsed.questions.size,2);
   } finally { await rm(tmp,{recursive:true,force:true}); }
 });
 test('CLI keygen, course-pack and verify detect tampering',async()=>{

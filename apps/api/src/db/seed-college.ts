@@ -1,4 +1,4 @@
-// Development-only engineering-college demo data and the reviewed import of the J_Platform question bank.
+// Development-only engineering-college demo data and a synthetic importer fixture.
 // All demo records use the `demo-` id prefix, `.test` e-mail addresses and names containing "(Demo)",
 // so they are always identifiable. Course shells are configuration only: they contain no fabricated
 // teaching material.
@@ -187,7 +187,7 @@ const DIFFICULTY: Record<string, string> = { Beginner: 'EASY', Easy: 'EASY', Med
  */
 export async function importJPlatformQuestionBank(client: pg.PoolClient): Promise<number> {
   const here = dirname(fileURLToPath(import.meta.url));
-  const file = join(here, '..', '..', '..', '..', 'content', 'j-platform-question-bank', 'questions.json');
+  const file = join(here, '..', '..', '..', '..', 'packages', 'pack-format', 'test', 'fixtures', 'jbank-synthetic.json');
   if (!existsSync(file)) return 0;
   const bank = JSON.parse(readFileSync(file, 'utf8')) as {
     questions: Array<{ slug: string; title: string; difficulty: string; category: string; description: string; constraints: string;

@@ -1,0 +1,33 @@
+{
+  "meta": { "status": "IMPORTED_UNREVIEWED" },
+  "questions": [
+    {
+      "slug": "synthetic-add-two",
+      "title": "Add two integers (synthetic fixture)",
+      "difficulty": "Beginner",
+      "category": "basics",
+      "description": "Read two integers and print their sum.",
+      "constraints": "Inputs fit in a signed 32-bit integer.",
+      "starterCode": "import java.util.*;\nclass Main { public static void main(String[] args) { } }",
+      "solutionCode": "import java.util.*;\nclass Main { public static void main(String[] args) { Scanner s=new Scanner(System.in); System.out.println(s.nextInt()+s.nextInt()); } }",
+      "testCases": [
+        { "input": "2 3\n", "expectedOutput": "5\n", "isHidden": false },
+        { "input": "-4 9\n", "expectedOutput": "5\n", "isHidden": true }
+      ]
+    },
+    {
+      "slug": "synthetic-count-characters",
+      "title": "Count characters (synthetic fixture)",
+      "difficulty": "Easy",
+      "category": "strings",
+      "description": "Read one line and print its number of characters.",
+      "constraints": "The line contains at most 100 characters.",
+      "starterCode": "import java.util.*;\nclass Main { public static void main(String[] args) { } }",
+      "solutionCode": "import java.util.*;\nclass Main { public static void main(String[] args) { System.out.println(new Scanner(System.in).nextLine().length()); } }",
+      "testCases": [
+        { "input": "PLATFORM\n", "expectedOutput": "8\n", "isHidden": false },
+        { "input": "\n", "expectedOutput": "0\n", "isHidden": true }
+      ]
+    }
+  ]
+}

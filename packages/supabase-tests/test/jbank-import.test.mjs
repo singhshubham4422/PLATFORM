@@ -7,12 +7,12 @@ import pg from 'pg';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const dbUrl = process.env.SUPABASE_TEST_DATABASE_URL;
 test('J-bank importer is stable-ID idempotent and preserves review status without solution fields', {skip:!dbUrl}, async()=>{
-  const script=path.join(root,'supabase/scripts/import-jbank.mjs'),bank=path.join(root,'content/j-platform-question-bank/questions.json');
+  const script=path.join(root,'supabase/scripts/import-jbank.mjs'),bank=path.join(root,'packages/pack-format/test/fixtures/jbank-synthetic.json');
   for(let i=0;i<2;i++) execFileSync(process.execPath,[script,'--in',bank,'--database-url',dbUrl,'--i-understand-this-writes'],{cwd:root,stdio:'pipe'});
   const client=new pg.Client({connectionString:dbUrl});await client.connect();
   try {
     const {rows:[course]}=await client.query("SELECT status,content_status FROM public.courses WHERE id='7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01'");assert.deepEqual(course,{status:'DRAFT',content_status:'IMPORTED_UNREVIEWED'});
-    const {rows:[counts]}=await client.query("SELECT count(DISTINCT q.id)::int questions,count(t.id)::int tests FROM public.questions q LEFT JOIN public.question_tests t ON t.question_id=q.id WHERE q.course_id='7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01'");assert.equal(counts.questions,240);assert.ok(counts.tests>0);
+    const {rows:[counts]}=await client.query("SELECT count(DISTINCT q.id)::int questions,count(t.id)::int tests FROM public.questions q LEFT JOIN public.question_tests t ON t.question_id=q.id WHERE q.course_id='7b0f5d7e-2b8c-4e47-9d0a-6a2c4f1d9e01'");assert.equal(counts.questions,2);assert.equal(counts.tests,4);
     const {rows:[columns]}=await client.query("SELECT count(*)::int FROM information_schema.columns WHERE table_schema='public' AND table_name='questions' AND column_name ILIKE '%solution%'");assert.equal(columns.count,0);
     const student='dc2f2ce2-1e46-48fc-8448-78a767b95411',org='3cc3b3c4-e9bb-41f7-b3b6-9ab84fed095e';
     await client.query('BEGIN');

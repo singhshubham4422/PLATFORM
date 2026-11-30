@@ -21,6 +21,7 @@ infra/judge/production/judge0.env
 infra/judge/production/judge0.conf
 
 # Generated runtimes and local state
+content/j-platform-question-bank/questions.json
 apps/student-desktop/public/pyodide/
 apps/student-desktop/public/monaco/
 .local/

@@ -29,4 +29,6 @@ The root pnpm scripts run the corresponding app or infrastructure commands. `pnp
 - `packages/language-config`: shared language metadata and validation.
 - `content/j-platform-question-bank`: imported practice problems marked unreviewed.
 
+Security note: the recovered bank is in local-only `.local/j-platform-question-bank/questions.json` and is practice-only. Its solutions and all 248 hidden tests were published in repository history; treat them as public forever and never use them in graded exams. Graded exams need newly authored questions and tests stored privately.
+
 See [local development](docs/development/local-development-guide.md), [production deployment](docs/deployment/production-deployment-guide.md), and [known limitations](docs/operations/known-limitations.md). Production readiness is not claimed until the real Judge0 acceptance suite, SQLite persistence, and visual browser review pass.
