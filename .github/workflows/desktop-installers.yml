@@ -140,10 +140,12 @@ jobs:
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
           echo 'Extracting RPM.'
+          trap - ERR
           set +e
           rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm)
           RPM_EXTRACT_STATUS=("${PIPESTATUS[@]}")
           set -e
+          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
           test "${RPM_EXTRACT_STATUS[0]}" -eq 0
           if [ "${RPM_EXTRACT_STATUS[1]}" -gt 1 ]; then
             echo "cpio extraction failed with status ${RPM_EXTRACT_STATUS[1]}" >&2
