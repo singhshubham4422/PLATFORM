@@ -138,7 +138,7 @@ async function fetchZig(work) {
   await rm(path.join(root, 'doc'), { recursive: true, force: true });
   await cp(root, path.join(outDir, 'zig'), { recursive: true, verbatimSymlinks: true });
   const zig = `{runtime}${sep}zig${exe}`;
-  const env = { ZIG_GLOBAL_CACHE_DIR: `{cache}${sep}zig`, ZIG_LOCAL_CACHE_DIR: `{cache}${sep}zig` };
+  const env = { ZIG_GLOBAL_CACHE_DIR: `{cache}${sep}zig` };
   const linkMath = hostOs === 'linux' ? ['-lm'] : [];
   return [
     {

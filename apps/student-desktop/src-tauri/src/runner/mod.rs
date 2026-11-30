@@ -146,7 +146,15 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path) {
         .env("USERPROFILE", work)
         .env("LANG", "C.UTF-8")
         .env("PYTHONIOENCODING", "utf-8")
-        .envs(rt.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .envs(rt.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if rt
+        .env
+        .iter()
+        .any(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR" || k == "ZIG_LOCAL_CACHE_DIR")
+    {
+        command.env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
+    }
+    command
         .current_dir(work)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -343,7 +351,11 @@ fn read_capped<R: std::io::Read>(mut r: R, cap: usize, overflow: Arc<AtomicBool>
     out
 }
 fn clean(text: &[u8], work: &Path) -> String {
-    String::from_utf8_lossy(text).replace(&work.to_string_lossy().to_string(), "<work>")
+    let w = work.to_string_lossy();
+    let s = String::from_utf8_lossy(text).replace(w.as_ref(), "<work>");
+    #[cfg(windows)]
+    let s = s.replace(&w.replace('\\', "/"), "<work>");
+    s
 }
 
 pub fn run_tests(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> RunResult {

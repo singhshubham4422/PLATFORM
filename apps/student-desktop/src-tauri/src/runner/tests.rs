@@ -274,4 +274,52 @@ mod probe {
                 && r.tests[1].expected_output.is_none()
         );
     }
+
+    #[test]
+    fn clean_scrubs_work_paths() {
+        let work = PathBuf::from(r"C:\tmp\run-123");
+        let raw = br"error at C:\tmp\run-123\src\main.c and C:/tmp/run-123/out/main.exe";
+        let cleaned = clean(raw, &work);
+        assert!(!cleaned.contains("run-123"), "work path leaked: {cleaned}");
+        assert!(cleaned.contains("<work>"));
+    }
+
+    #[test]
+    fn minimal_env_isolates_zig_local_cache() {
+        let mut rt = runtime("runner_probe.exe", &["env"]);
+        rt.env = vec![
+            ("ZIG_GLOBAL_CACHE_DIR".into(), r"C:\shared\zig".into()),
+            ("ZIG_LOCAL_CACHE_DIR".into(), r"C:\shared\zig".into()),
+        ];
+        let work = tempfile::tempdir().unwrap();
+        let r = run_tests(
+            &spec(
+                vec![TestCase {
+                    id: "custom".into(),
+                    input: String::new(),
+                    expected_output: None,
+                    hidden: false,
+                }],
+                Mode::Custom,
+                2000,
+                256,
+                64,
+            ),
+            &rt,
+            work.path(),
+        );
+        let out = r.tests[0].stdout.clone().unwrap_or_default();
+        assert!(
+            out.contains("ZIG_GLOBAL_CACHE_DIR=C:\\shared\\zig"),
+            "global cache missing: {out}"
+        );
+        assert!(
+            !out.contains("ZIG_LOCAL_CACHE_DIR=C:\\shared\\zig"),
+            "local cache still shared: {out}"
+        );
+        assert!(
+            out.contains("zig-local"),
+            "local cache not isolated to work dir: {out}"
+        );
+    }
 }
