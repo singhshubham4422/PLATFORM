@@ -28,7 +28,12 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
     try {
       if (!sent) {
         // Errors such as "user not found" are deliberately not shown (no account enumeration).
-        await sb.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } }).catch(() => undefined);
+        const { error: sendError } = await sb.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } });
+        // Connection problems say nothing about whether an account exists, so they can be shown.
+        if (sendError?.name === 'AuthRetryableFetchError' && !sendError.status) {
+          setError('Could not reach the sign-in service. Check your connection and try again.');
+          return;
+        }
         setSent(true);
         setInfo(GENERIC_SENT);
         return;

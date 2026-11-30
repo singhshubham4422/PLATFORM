@@ -103,6 +103,19 @@ fn quote_template(
     };
     Ok((program.clone(), expanded[1..].to_vec()))
 }
+/// Student programs and compilers are console programs; without this flag Windows opens a
+/// terminal window for each one (the desktop app itself has no console).
+pub(crate) fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path) {
     command.env_clear();
     let runtime_bin = Path::new(&rt.path).join("bin");
@@ -167,6 +180,7 @@ fn execute(
 ) -> Result<Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    hide_console(&mut cmd);
     minimal_env(&mut cmd, rt, work);
     #[cfg(unix)]
     limits_unix::set_limits(&mut cmd, cpu_time, mem_mb, rt.language == "JAVA", compile);

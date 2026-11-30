@@ -21,7 +21,8 @@ pub fn set_limits(
     compile: bool,
 ) {
     let secs = (cpu_time.as_secs().max(1).min(i32::MAX as u64)) as libc::rlim_t;
-    let reserve = if java { 512 } else { 0 };
+    // The JVM reserves address space for code cache, class space and per-thread stacks.
+    let reserve = if java { 1024 } else { 0 };
     let mem = memory_mb
         .saturating_add(reserve)
         .saturating_mul(1024 * 1024) as libc::rlim_t;

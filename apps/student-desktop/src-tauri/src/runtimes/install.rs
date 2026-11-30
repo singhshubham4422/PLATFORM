@@ -465,6 +465,7 @@ fn run_command(
     };
     let program = expand(program, runtime, source, out, exe, main, 256);
     let mut cmd = Command::new(program);
+    crate::runner::hide_console(&mut cmd);
     cmd.args(
         rest.iter()
             .map(|x| expand(x, runtime, source, out, exe, main, 256)),

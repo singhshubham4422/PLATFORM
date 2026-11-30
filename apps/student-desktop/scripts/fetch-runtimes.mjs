@@ -199,6 +199,8 @@ async function fetchJava(work) {
     version,
     dir: 'java',
     sourceFile: 'Main.java',
+    // glibc otherwise reserves a large malloc arena per JVM thread, which counts against RLIMIT_AS.
+    env: { MALLOC_ARENA_MAX: '2' },
     compile: [
       `{runtime}${sep}bin${sep}javac${exe}`,
       '-J-Xmx512m',
@@ -214,7 +216,7 @@ async function fetchJava(work) {
     run: [
       `{runtime}${sep}bin${sep}java${exe}`,
       '-Xmx{memMb}m',
-      '-Xss16m',
+      '-Xss8m',
       '-XX:+UseSerialGC',
       '-XX:TieredStopAtLevel=1',
       '-XX:ReservedCodeCacheSize=64m',
