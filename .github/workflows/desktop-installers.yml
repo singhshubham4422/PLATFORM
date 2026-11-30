@@ -64,7 +64,7 @@ jobs:
           cache: pnpm
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf xdg-utils
+        run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf xdg-utils rpm2cpio cpio xvfb
       - run: pnpm install --frozen-lockfile
       - name: Fetch bundled compilers
         run: pnpm --filter @platform/student-desktop runtimes:fetch
@@ -75,25 +75,100 @@ jobs:
         shell: bash
         run: |
           if [ "${RUNNER_OS}" = "Linux" ]; then
-            export LD_LIBRARY_PATH="$PWD/src-tauri/runtimes/java/lib:$PWD/src-tauri/runtimes/java/lib/server:$PWD/src-tauri/runtimes/python/lib:${LD_LIBRARY_PATH:-}"
+            # Scoped to the build process tree; LD_LIBRARY_PATH is not written into app metadata.
+            LD_LIBRARY_PATH="$PWD/src-tauri/runtimes/java/lib:$PWD/src-tauri/runtimes/java/lib/server:$PWD/src-tauri/runtimes/python/lib:${LD_LIBRARY_PATH:-}" pnpm tauri build
+          else
+            pnpm tauri build
           fi
-          pnpm tauri build
       - name: Verify installed Linux deb runtimes
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           sudo dpkg -i apps/student-desktop/target/release/bundle/deb/*.deb
           RT="/usr/lib/PLATFORM Student/runtimes"
-          test -x "$RT/python/bin/python3" && test -x "$RT/java/bin/java" && test -x "$RT/java/bin/javac" && test -x "$RT/zig/zig"
+          test -x "$RT/python/bin/python3"
+          test -x "$RT/java/bin/java"
+          test -x "$RT/java/bin/javac"
+          test -x "$RT/zig/zig"
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
-          "$RT/python/bin/python3" -c 'print("py-ok")'
-          printf '#include <stdio.h>\nint main(void){puts("c-ok");return 0;}\n' > "$TMP/m.c"
-          ZIG_GLOBAL_CACHE_DIR="$TMP/zc" ZIG_LOCAL_CACHE_DIR="$TMP/zl" "$RT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c" && "$TMP/c_bin"
-          printf '#include <iostream>\nint main(){std::cout<<"cpp-ok\n";}\n' > "$TMP/m.cpp"
-          ZIG_GLOBAL_CACHE_DIR="$TMP/zc" ZIG_LOCAL_CACHE_DIR="$TMP/zl" "$RT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp" && "$TMP/cpp_bin"
-          printf 'public class Main{public static void main(String[] a){System.out.println("java-ok");}}\n' > "$TMP/Main.java"
-          "$RT/java/bin/javac" -d "$TMP" "$TMP/Main.java" && "$RT/java/bin/java" -cp "$TMP" Main
+          mkdir -p "$TMP/home"
+          cat > "$TMP/main.py" <<'PY'
+          print("py-ok")
+          PY
+          cat > "$TMP/m.c" <<'C'
+          #include <stdio.h>
+          int main(void) { puts("c-ok"); return 0; }
+          C
+          cat > "$TMP/m.cpp" <<'CPP'
+          #include <iostream>
+          int main() { std::cout << "cpp-ok\n"; }
+          CPP
+          cat > "$TMP/Main.java" <<'JAVA'
+          public class Main { public static void main(String[] args) { System.out.println("java-ok"); } }
+          JAVA
+          expect_output() {
+            local expected="$1"
+            shift
+            local actual
+            actual="$(env -i HOME="${TEST_HOME:?}" PATH="" "$@")"
+            test "$actual" = "$expected"
+          }
+          TEST_HOME="$TMP/home"
+          expect_output py-ok "$RT/python/bin/python3" "$TMP/main.py"
+          env -i HOME="$TMP/home" PATH="" "$RT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c"
+          expect_output c-ok "$TMP/c_bin"
+          env -i HOME="$TMP/home" PATH="" "$RT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp"
+          expect_output cpp-ok "$TMP/cpp_bin"
+          env -i HOME="$TMP/home" PATH="" "$RT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
+          expect_output java-ok "$RT/java/bin/java" -cp "$TMP" Main
+          if expect_output py-intentional-mismatch "$RT/python/bin/python3" -c 'print("py-ok")'; then
+            echo 'output assertion accepted a deliberately wrong expected result' >&2
+            exit 1
+          fi
+          echo 'Output assertion rejected the deliberate mismatch as expected.'
+          echo 'AppImage and RPM runtime verification follows.'
+          mkdir -p "$TMP/appimage" "$TMP/rpm"
+          APPIMAGE="$(find apps/student-desktop/target/release/bundle -name '*.AppImage' -print -quit)"
+          RPM="$(find apps/student-desktop/target/release/bundle -name '*.rpm' -print -quit)"
+          test -n "$APPIMAGE"
+          test -n "$RPM"
+          (cd "$TMP/appimage" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
+          RPMROOT="$TMP/rpm/root"
+          mkdir -p "$RPMROOT"
+          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm --quiet)
+          APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
+          RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
+          for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
+            TEST_HOME="$(mktemp -d "$TMP/runtime-home-XXXX")"
+            test -x "$RUNTIME_ROOT/python/bin/python3"
+            test -x "$RUNTIME_ROOT/java/bin/java"
+            test -x "$RUNTIME_ROOT/java/bin/javac"
+            test -x "$RUNTIME_ROOT/zig/zig"
+            expect_output py-ok "$RUNTIME_ROOT/python/bin/python3" "$TMP/main.py"
+            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c"
+            expect_output c-ok "$TMP/c_bin"
+            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp"
+            expect_output cpp-ok "$TMP/cpp_bin"
+            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
+            expect_output java-ok "$RUNTIME_ROOT/java/bin/java" -cp "$TMP" Main
+          done
+          APPIMAGE_BIN="$TMP/appimage/squashfs-root/AppRun"
+          test -x "$APPIMAGE_BIN"
+          set +e
+          timeout 20s xvfb-run -a "$APPIMAGE_BIN" >/dev/null 2>&1
+          APPIMAGE_STATUS=$?
+          set -e
+          if [ "$APPIMAGE_STATUS" -ne 0 ] && [ "$APPIMAGE_STATUS" -ne 124 ]; then exit "$APPIMAGE_STATUS"; fi
+          DEB_PACKAGE="$(dpkg-deb -f apps/student-desktop/target/release/bundle/deb/*.deb Package)"
+          DEB_BIN="$(dpkg -L "$DEB_PACKAGE" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')"
+          test -n "$DEB_BIN"
+          set +e
+          timeout 20s xvfb-run -a "$DEB_BIN" >/dev/null 2>&1
+          DEB_STATUS=$?
+          set -e
+          if [ "$DEB_STATUS" -ne 0 ] && [ "$DEB_STATUS" -ne 124 ]; then exit "$DEB_STATUS"; fi
       - name: Collect installers
         shell: bash
         run: |

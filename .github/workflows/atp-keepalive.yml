@@ -18,7 +18,13 @@ jobs:
         env:
           ATP_USER: ${{ secrets.ATP_USER }}
         run: |
-          if [ -z "$ATP_USER" ]; then echo "ATP secrets are not configured yet; skipping the keep-alive."; echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -z "$ATP_USER" ]; then
+            echo "::warning::ATP_USER is unset; ATP keep-alive did not run. Configure ATP_USER and the companion ATP secrets after owner review."
+            echo "ATP keep-alive skipped: ATP_USER is unset. This run did not query ATP." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ATP_USER is present; the keep-alive will attempt the ATP query." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - if: steps.cfg.outputs.skip != 'true'
         run: npm install --prefix "$RUNNER_TEMP/lp-atp-driver" --ignore-scripts --no-save oracledb@6.10.0
       - if: steps.cfg.outputs.skip != 'true'
