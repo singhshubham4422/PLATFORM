@@ -140,7 +140,18 @@ jobs:
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
           echo 'Extracting RPM.'
+          set +e
           rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm)
+          RPM_EXTRACT_STATUS=("${PIPESTATUS[@]}")
+          set -e
+          test "${RPM_EXTRACT_STATUS[0]}" -eq 0
+          if [ "${RPM_EXTRACT_STATUS[1]}" -gt 1 ]; then
+            echo "cpio extraction failed with status ${RPM_EXTRACT_STATUS[1]}" >&2
+            exit "${RPM_EXTRACT_STATUS[1]}"
+          fi
+          if [ "${RPM_EXTRACT_STATUS[1]}" -eq 1 ]; then
+            echo 'cpio reported extraction warnings; required packaged runtimes are tested below.' >&2
+          fi
           APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
           RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
           for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
