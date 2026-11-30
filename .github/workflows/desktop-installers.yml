@@ -85,6 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
           sudo dpkg -i apps/student-desktop/target/release/bundle/deb/*.deb
           RT="/usr/lib/PLATFORM Student/runtimes"
           test -x "$RT/python/bin/python3"
@@ -134,14 +135,17 @@ jobs:
           RPM="$(find apps/student-desktop/target/release/bundle -name '*.rpm' -print -quit)"
           test -n "$APPIMAGE"
           test -n "$RPM"
+          echo 'Extracting AppImage.'
           (cd "$TMP/appimage" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
+          echo 'Extracting RPM.'
           rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm --quiet)
           APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
           RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
           for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
             TEST_HOME="$(mktemp -d "$TMP/runtime-home-XXXX")"
+            echo "Checking packaged runtimes under $RUNTIME_ROOT."
             test -x "$RUNTIME_ROOT/python/bin/python3"
             test -x "$RUNTIME_ROOT/java/bin/java"
             test -x "$RUNTIME_ROOT/java/bin/javac"
@@ -156,6 +160,7 @@ jobs:
           done
           APPIMAGE_BIN="$TMP/appimage/squashfs-root/AppRun"
           test -x "$APPIMAGE_BIN"
+          echo 'Smoke starting AppImage under xvfb.'
           set +e
           timeout 20s xvfb-run -a "$APPIMAGE_BIN" >/dev/null 2>&1
           APPIMAGE_STATUS=$?
@@ -164,6 +169,7 @@ jobs:
           DEB_PACKAGE="$(dpkg-deb -f apps/student-desktop/target/release/bundle/deb/*.deb Package)"
           DEB_BIN="$(dpkg -L "$DEB_PACKAGE" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')"
           test -n "$DEB_BIN"
+          echo 'Smoke starting installed deb under xvfb.'
           set +e
           timeout 20s xvfb-run -a "$DEB_BIN" >/dev/null 2>&1
           DEB_STATUS=$?
