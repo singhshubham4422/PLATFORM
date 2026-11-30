@@ -72,7 +72,28 @@ jobs:
         run: cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
       - name: Build installers
         working-directory: apps/student-desktop
-        run: pnpm tauri build --verbose
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            export LD_LIBRARY_PATH="$PWD/src-tauri/runtimes/java/lib:$PWD/src-tauri/runtimes/java/lib/server:$PWD/src-tauri/runtimes/python/lib:${LD_LIBRARY_PATH:-}"
+          fi
+          pnpm tauri build
+      - name: Verify installed Linux deb runtimes
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo dpkg -i apps/student-desktop/target/release/bundle/deb/*.deb
+          RT="/usr/lib/PLATFORM Student/runtimes"
+          test -x "$RT/python/bin/python3" && test -x "$RT/java/bin/java" && test -x "$RT/java/bin/javac" && test -x "$RT/zig/zig"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          "$RT/python/bin/python3" -c 'print("py-ok")'
+          printf '#include <stdio.h>\nint main(void){puts("c-ok");return 0;}\n' > "$TMP/m.c"
+          ZIG_GLOBAL_CACHE_DIR="$TMP/zc" ZIG_LOCAL_CACHE_DIR="$TMP/zl" "$RT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c" && "$TMP/c_bin"
+          printf '#include <iostream>\nint main(){std::cout<<"cpp-ok\n";}\n' > "$TMP/m.cpp"
+          ZIG_GLOBAL_CACHE_DIR="$TMP/zc" ZIG_LOCAL_CACHE_DIR="$TMP/zl" "$RT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp" && "$TMP/cpp_bin"
+          printf 'public class Main{public static void main(String[] a){System.out.println("java-ok");}}\n' > "$TMP/Main.java"
+          "$RT/java/bin/javac" -d "$TMP" "$TMP/Main.java" && "$RT/java/bin/java" -cp "$TMP" Main
       - name: Collect installers
         shell: bash
         run: |
