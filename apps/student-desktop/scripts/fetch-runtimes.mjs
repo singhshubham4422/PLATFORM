@@ -309,6 +309,14 @@ async function fetchJava(work, pinned) {
     ],
     { stdio: 'inherit' },
   );
+  // Generate the default CDS archive (`classes.jsa`) for faster javac and student JVM startup.
+  const javaBin = path.join(target, 'bin', `java${exe}`);
+  log('generating Java CDS archive');
+  try {
+    execFileSync(javaBin, ['-Xshare:dump'], { stdio: 'inherit' });
+  } catch (err) {
+    log(`warning: CDS archive generation skipped (${err instanceof Error ? err.message : String(err)})`);
+  }
   // jlink already copies the legal notices of every module it includes into `legal/`.
   return {
     language: 'JAVA',
