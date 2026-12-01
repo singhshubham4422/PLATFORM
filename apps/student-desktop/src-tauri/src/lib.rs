@@ -30,7 +30,11 @@ fn require_active_user(active: &State<ActiveUser>) -> CmdResult<String> {
 }
 
 #[tauri::command]
-fn set_active_user(user_id: Option<String>, active: State<ActiveUser>) -> CmdResult<()> {
+fn set_active_user(
+    user_id: Option<String>,
+    active: State<ActiveUser>,
+    runs: State<runner::RunRegistry>,
+) -> CmdResult<()> {
     let normalized = match user_id {
         Some(id) => {
             let t = id.trim().to_owned();
@@ -45,6 +49,9 @@ fn set_active_user(user_id: Option<String>, active: State<ActiveUser>) -> CmdRes
         .0
         .lock()
         .map_err(|_| "AUTH_REQUIRED: active user lock poisoned".to_string())?;
+    if *guard != normalized {
+        runs.cancel_all();
+    }
     *guard = normalized;
     Ok(())
 }
@@ -352,6 +359,7 @@ pub fn run() {
                 .map_err(|e| format!("cannot open local database: {e}"))?;
             app.manage(Store(Mutex::new(conn)));
             app.manage(ActiveUser(Mutex::new(None)));
+            app.manage(runner::RunRegistry::default());
             let bundled = app
                 .path()
                 .resource_dir()
@@ -402,6 +410,7 @@ pub fn run() {
             runtimes_install,
             runtimes_remove,
             run_custom,
+            cancel_run,
             packs_install_from_url,
             packs_import_file,
             packs_list,
@@ -421,8 +430,15 @@ pub fn run() {
             assessment_store_key,
             assessment_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit)
+                && let Some(runs) = app_handle.try_state::<runner::RunRegistry>()
+            {
+                runs.cancel_all();
+            }
+        });
 }
 
 #[tauri::command]
@@ -477,13 +493,21 @@ fn runtimes_remove(
 }
 
 #[tauri::command]
+fn cancel_run(run_id: String, runs: State<'_, runner::RunRegistry>) -> bool {
+    runs.cancel(&run_id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn run_custom(
     language: String,
     source: String,
     stdin: String,
     limits: runner::Limits,
+    run_id: Option<String>,
     state: State<'_, Store>,
     manager: State<'_, runtimes::RuntimeManager>,
+    runs: State<'_, runner::RunRegistry>,
 ) -> CmdResult<runner::RunResult> {
     let language = language.to_ascii_uppercase();
     let rt = runtimes::resolve(&state, &manager, &language)?;
@@ -505,9 +529,15 @@ async fn run_custom(
     };
     let root = manager.root.join("runner");
     std::fs::create_dir_all(&root).map_err(|e| format!("IO: {e}"))?;
-    tauri::async_runtime::spawn_blocking(move || runner::run_tests(&spec, &rt, &root))
-        .await
-        .map_err(|e| format!("Runner task failed: {e}"))
+    let rid = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cancel_flag = runs.register(&rid);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        runner::run_tests_checked(&spec, &rt, &root, &cancel_flag)
+    })
+    .await
+    .map_err(|e| format!("Runner task failed: {e}"));
+    runs.unregister(&rid);
+    res?
 }
 
 #[tauri::command]
@@ -557,20 +587,22 @@ fn packs_get_question(
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn run_question(
+async fn run_question(
     pack_id: String,
     question_id: String,
     language: String,
     source: String,
     mode: String,
+    run_id: Option<String>,
     state: State<'_, Store>,
     active: State<'_, ActiveUser>,
     pack_manager: State<'_, packs::PackManager>,
     runtime_manager: State<'_, runtimes::RuntimeManager>,
     secrets: State<'_, secrets::Secrets>,
+    runs: State<'_, runner::RunRegistry>,
 ) -> CmdResult<runner::RunResult> {
     let uid = require_active_user(&active)?;
-    packs::run_question(
+    let prepared = packs::prepare_question(
         &state,
         &pack_manager,
         &runtime_manager,
@@ -581,7 +613,30 @@ fn run_question(
         &language,
         &source,
         &mode,
-    )
+    )?;
+    let rid = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cancel_flag = runs.register(&rid);
+    let spec = prepared.spec;
+    let rt = prepared.runtime;
+    let root = prepared.work_root;
+    let run_res = tauri::async_runtime::spawn_blocking(move || {
+        runner::run_tests_checked(&spec, &rt, &root, &cancel_flag)
+    })
+    .await
+    .map_err(|e| format!("Runner task failed: {e}"));
+    runs.unregister(&rid);
+    let result = run_res??;
+    packs::persist_attempt(
+        &state,
+        secrets.0.as_ref(),
+        &uid,
+        &prepared.row,
+        &question_id,
+        &language,
+        &source,
+        &result,
+    )?;
+    Ok(result)
 }
 
 // ---- Phase 05: attempts, activity, device (C6) ----
@@ -1126,7 +1181,10 @@ mod tests {
         kv.set("auth", "chunks:2").unwrap();
         kv.set("auth:0", "hel").unwrap();
         kv.set("auth:1", "lo").unwrap();
-        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some("hello".into()));
+        assert_eq!(
+            load_session_with(&kv, "auth").unwrap(),
+            Some("hello".into())
+        );
 
         // v2:<gen>:<count>
         kv.set("auth", "v2:5:2").unwrap();

@@ -10,11 +10,12 @@ mod tests;
 use crate::runtimes::ResolvedRuntime;
 pub use spec::{Limits, Mode, RunResult, RunSpec, TestCase, TestResult};
 use std::{
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -22,27 +23,125 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
-static RUN_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-    std::sync::OnceLock::new();
-struct RunPermit;
-impl RunPermit {
-    fn acquire() -> Self {
-        let (lock, ready) =
-            RUN_SLOTS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
-        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= 2 {
-            n = ready.wait(n).unwrap_or_else(|e| e.into_inner());
+/// Tracks active runs by `run_id` so the UI or sign-out/exit can cancel them immediately.
+#[derive(Default)]
+pub struct RunRegistry(Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+impl RunRegistry {
+    pub fn register(&self, run_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(run_id.to_owned(), flag.clone());
         }
-        *n += 1;
-        Self
+        flag
+    }
+
+    pub fn unregister(&self, run_id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(run_id);
+        }
+    }
+
+    pub fn cancel(&self, run_id: &str) -> bool {
+        if let Ok(map) = self.0.lock()
+            && let Some(flag) = map.get(run_id)
+        {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.0.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
+
+#[derive(Default)]
+struct SlotState {
+    user_runs: usize,
+    waiting_users: usize,
+    warmup_active: bool,
+    warmup_cancel: Option<Arc<AtomicBool>>,
+}
+
+static RUN_SLOTS: OnceLock<(Mutex<SlotState>, Condvar)> = OnceLock::new();
+fn slots() -> &'static (Mutex<SlotState>, Condvar) {
+    RUN_SLOTS.get_or_init(|| (Mutex::new(SlotState::default()), Condvar::new()))
+}
+
+struct RunPermit {
+    is_warmup: bool,
+}
+
+impl RunPermit {
+    fn acquire_user(fail_if_busy: bool) -> Result<Self, String> {
+        let (lock, ready) = slots();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiting_users += 1;
+        if let Some(flag) = &st.warmup_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let wait_limit = if fail_if_busy {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(60)
+        };
+        let deadline = Instant::now() + wait_limit;
+        while st.user_runs >= 2 || st.warmup_active {
+            if fail_if_busy && st.user_runs >= 2 && !st.warmup_active {
+                st.waiting_users -= 1;
+                ready.notify_all();
+                return Err(
+                    "RUNNER_BUSY: Another run is in progress. Please wait or stop it.".into(),
+                );
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                st.waiting_users -= 1;
+                ready.notify_all();
+                return Err(
+                    "RUNNER_BUSY: Another run is in progress. Please wait or stop it.".into(),
+                );
+            }
+            let (next, _) = ready
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+        st.waiting_users -= 1;
+        st.user_runs += 1;
+        Ok(Self { is_warmup: false })
+    }
+
+    fn try_acquire_warmup() -> Option<(Self, Arc<AtomicBool>)> {
+        let (lock, _) = slots();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.user_runs > 0 || st.waiting_users > 0 || st.warmup_active {
+            return None;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        st.warmup_active = true;
+        st.warmup_cancel = Some(flag.clone());
+        Some((Self { is_warmup: true }, flag))
+    }
+}
+
 impl Drop for RunPermit {
     fn drop(&mut self) {
-        let (lock, ready) = RUN_SLOTS.get().expect("run semaphore initialized");
-        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *n = n.saturating_sub(1);
-        ready.notify_one();
+        let (lock, ready) = slots();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_warmup {
+            st.warmup_active = false;
+            st.warmup_cancel = None;
+        } else {
+            st.user_runs = st.user_runs.saturating_sub(1);
+        }
+        ready.notify_all();
     }
 }
 
@@ -116,6 +215,73 @@ pub(crate) fn hide_console(command: &mut Command) {
     let _ = command;
 }
 
+const SEED_MANIFEST_FILE: &str = ".seed-manifest.json";
+
+fn hash_tree(dir: &Path, base: &Path, out: &mut BTreeMap<String, String>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("IO: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("IO: {e}"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("IO: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("SEED_SYMLINK_REJECTED".into());
+        }
+        if meta.is_dir() {
+            hash_tree(&path, base, out)?;
+        } else if meta.is_file() {
+            if path.file_name().and_then(|s| s.to_str()) == Some(SEED_MANIFEST_FILE) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| format!("IO: {e}"))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path).map_err(|e| format!("IO: {e}"))?;
+            out.insert(rel, crate::attempts::sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a SHA-256 manifest for a clean Zig seed cache so later compiles can verify integrity
+/// before copying into a private per-run directory.
+fn write_seed_manifest(seed_dir: &Path) -> Result<(), String> {
+    let mut files = BTreeMap::new();
+    hash_tree(seed_dir, seed_dir, &mut files)?;
+    let json = serde_json::to_string(&files).map_err(|e| format!("IO: {e}"))?;
+    fs::write(seed_dir.join(SEED_MANIFEST_FILE), json).map_err(|e| format!("IO: {e}"))
+}
+
+/// Copies a seed Zig cache into `dest` ONLY if `seed.manifest` exists and every file's SHA-256
+/// matches (and no extra/tampered files exist). Uses real file copies, never hardlinks.
+fn copy_verified_seed(seed_dir: &Path, dest: &Path) -> bool {
+    let manifest_path = seed_dir.join(SEED_MANIFEST_FILE);
+    let Ok(raw) = fs::read(&manifest_path) else {
+        return false;
+    };
+    let Ok(expected) = serde_json::from_slice::<BTreeMap<String, String>>(&raw) else {
+        return false;
+    };
+    let mut actual = BTreeMap::new();
+    if hash_tree(seed_dir, seed_dir, &mut actual).is_err() || actual != expected {
+        return false;
+    }
+    for rel in expected.keys() {
+        let src = seed_dir.join(rel);
+        let dst = dest.join(rel);
+        if let Some(parent) = dst.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return false;
+        }
+        if fs::copy(&src, &dst).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile: bool) {
     command.env_clear();
     let runtime_bin = Path::new(&rt.path).join("bin");
@@ -149,16 +315,21 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile
         .envs(
             rt.env
                 .iter()
-                .filter(|(k, _)| {
-                    compile || (k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
-                })
+                .filter(|(k, _)| k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-    // Keep Zig's local build cache isolated per compile, while preserving the persistent
-    // ZIG_GLOBAL_CACHE_DIR from rt.env for fast warm C/C++ compiles; never expose either
-    // cache directory to the student run step.
+    // Isolate BOTH Zig caches per compile inside `work`, optionally seeding `zig-global` from a
+    // SHA-256-verified copy of the pre-warmed cache (never sharing a writable cache directory).
     if compile && rt.env.iter().any(|(k, _)| k.starts_with("ZIG_")) {
-        command.env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
+        let global_dir = work.join("zig-global");
+        let local_dir = work.join("zig-local");
+        let _ = fs::create_dir_all(&global_dir);
+        let _ = fs::create_dir_all(&local_dir);
+        if let Some((_, seed)) = rt.env.iter().find(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR") {
+            let _ = copy_verified_seed(Path::new(seed), &global_dir);
+        }
+        command.env("ZIG_GLOBAL_CACHE_DIR", global_dir);
+        command.env("ZIG_LOCAL_CACHE_DIR", local_dir);
     }
     command
         .current_dir(work)
@@ -173,11 +344,21 @@ struct Output {
     err: Vec<u8>,
     code: Option<i32>,
     timed: bool,
+    cancelled: bool,
     overflow: bool,
     elapsed: u64,
     peak_kb: u64,
     memory_limit_hit: bool,
     cpu_limit_hit: bool,
+}
+fn join_bounded<T: Send + 'static>(handle: thread::JoinHandle<T>, timeout: Duration) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        if let Ok(v) = handle.join() {
+            let _ = tx.send(v);
+        }
+    });
+    rx.recv_timeout(timeout).ok()
 }
 #[allow(clippy::too_many_arguments)]
 fn execute(
@@ -191,9 +372,18 @@ fn execute(
     out_limit: usize,
     mem_mb: u64,
     compile: bool,
+    cancel: &AtomicBool,
 ) -> Result<Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    }
+    #[cfg(not(windows))]
     hide_console(&mut cmd);
     minimal_env(&mut cmd, rt, work, compile);
     #[cfg(unix)]
@@ -235,6 +425,13 @@ fn execute(
             return Err(error);
         }
     };
+    #[cfg(windows)]
+    if let Err(error) = limits_windows::resume_process(child.id()) {
+        job.kill_all();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let mut stdin = child
         .stdin
         .take()
@@ -259,11 +456,21 @@ fn execute(
     let err_thread =
         thread::spawn(move || read_capped(err, 16 * 1024, Arc::new(AtomicBool::new(false))));
     let mut timed = false;
+    let mut cancelled = false;
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cpu_polled_hit = false;
     let cpu_limit_ms = cpu_time.as_millis() as u64;
     let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            #[cfg(windows)]
+            job.kill_all();
+            kill_tree(&mut child);
+            break child.wait().ok();
+        }
         if overflow.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            job.kill_all();
             kill_tree(&mut child);
             break child.wait().ok();
         }
@@ -299,10 +506,13 @@ fn execute(
         s
     };
     #[cfg(not(windows))]
-    let stats = (0u64, false, false);
-    let _ = writer.join();
-    let out = out_thread.join().unwrap_or_default();
-    let err = err_thread.join().unwrap_or_default();
+    let stats = {
+        kill_tree(&mut child);
+        (0u64, false, false)
+    };
+    let _ = join_bounded(writer, Duration::from_millis(500));
+    let out = join_bounded(out_thread, Duration::from_millis(500)).unwrap_or_default();
+    let err = join_bounded(err_thread, Duration::from_millis(500)).unwrap_or_default();
     #[cfg(windows)]
     drop(job);
     #[cfg(windows)]
@@ -321,6 +531,7 @@ fn execute(
         err,
         code: status.and_then(|s| s.code()),
         timed,
+        cancelled,
         overflow: overflow.load(Ordering::Relaxed),
         elapsed,
         peak_kb,
@@ -364,12 +575,40 @@ fn clean(text: &[u8], work: &Path) -> String {
     s
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_tests(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> RunResult {
-    // TODO(offline-integration): consider WFP/AppContainer network isolation for high-stakes mode
-    let _slot = RunPermit::acquire();
-    run_tests_inner(spec, rt, work_root)
+    let cancel = AtomicBool::new(false);
+    run_tests_with_cancel(spec, rt, work_root, &cancel)
 }
-fn run_tests_inner(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> RunResult {
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn run_tests_with_cancel(
+    spec: &RunSpec,
+    rt: &ResolvedRuntime,
+    work_root: &Path,
+    cancel: &AtomicBool,
+) -> RunResult {
+    let _slot = RunPermit::acquire_user(false).expect("test runner slot");
+    run_tests_inner(spec, rt, work_root, cancel)
+}
+
+pub fn run_tests_checked(
+    spec: &RunSpec,
+    rt: &ResolvedRuntime,
+    work_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<RunResult, String> {
+    // TODO(offline-integration): consider WFP/AppContainer network isolation for high-stakes mode
+    let _slot = RunPermit::acquire_user(true)?;
+    Ok(run_tests_inner(spec, rt, work_root, cancel))
+}
+
+fn run_tests_inner(
+    spec: &RunSpec,
+    rt: &ResolvedRuntime,
+    work_root: &Path,
+    cancel: &AtomicBool,
+) -> RunResult {
     let started = timestamp();
     let attempt = uuid::Uuid::new_v4().to_string();
     let total = spec.tests.len();
@@ -411,9 +650,23 @@ fn run_tests_inner(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> Ru
                 64 * 1024,
                 1024,
                 true,
+                cancel,
             )
         });
         match compiled_result {
+            Ok(o) if o.cancelled => {
+                return result(
+                    spec,
+                    attempt,
+                    started,
+                    Some("Run cancelled.".into()),
+                    vec![],
+                    "CANCELLED",
+                    0,
+                    total,
+                    0,
+                );
+            }
             Ok(o) if o.code == Some(0) && !o.timed => {}
             Ok(o) => {
                 compile_output = Some(clean(&[o.err, o.out].concat(), &root));
@@ -472,6 +725,10 @@ fn run_tests_inner(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> Ru
     let mut overall = "ACCEPTED";
     let mut total_time = 0;
     for case in &spec.tests {
+        if cancel.load(Ordering::Relaxed) {
+            overall = "CANCELLED";
+            break;
+        }
         let timeout = Duration::from_millis(
             spec.limits
                 .time_limit_ms
@@ -489,12 +746,15 @@ fn run_tests_inner(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> Ru
             (spec.limits.output_limit_kb * 1024) as usize,
             spec.limits.memory_limit_mb,
             false,
+            cancel,
         );
         let (verdict, out, err, time, memory) = match o {
             Ok(o) => {
                 let out = clean(&o.out, &root);
                 let err = clean(&o.err, &root);
-                let v = if o.overflow {
+                let v = if o.cancelled {
+                    "CANCELLED"
+                } else if o.overflow {
                     "OUTPUT_LIMIT_EXCEEDED"
                 } else if o.memory_limit_hit && (o.code != Some(0) || o.timed) {
                     "MEMORY_LIMIT_EXCEEDED"
@@ -519,6 +779,10 @@ fn run_tests_inner(spec: &RunSpec, rt: &ResolvedRuntime, work_root: &Path) -> Ru
             }
             Err(e) => ("RUNTIME_ERROR", String::new(), e, 0, 0),
         };
+        if verdict == "CANCELLED" {
+            overall = "CANCELLED";
+            break;
+        }
         if verdict != "ACCEPTED" && overall == "ACCEPTED" {
             overall = verdict;
         }
@@ -583,9 +847,13 @@ fn result(
         finished_at: timestamp(),
     }
 }
-/// Compile a tiny program once so the first real compile is fast (fills compiler caches).
+/// Compile a tiny program once so the first real compile is fast (populates a SHA-256-verified
+/// seed cache). Yields immediately if a user run is active or waiting.
 pub fn warm_up(rt: &ResolvedRuntime, work_root: &Path) -> Result<(), String> {
     let Some(template) = &rt.compile else {
+        return Ok(());
+    };
+    let Some((_permit, cancel)) = RunPermit::try_acquire_warmup() else {
         return Ok(());
     };
     let root = work_root.join(format!("warm-{}", uuid::Uuid::new_v4()));
@@ -629,12 +897,42 @@ pub fn warm_up(rt: &ResolvedRuntime, work_root: &Path) -> Result<(), String> {
         64 * 1024,
         2048,
         true,
+        &cancel,
     )?;
+    if out.cancelled {
+        return Ok(());
+    }
     if out.code == Some(0) && !out.timed {
+        if let Some((_, seed)) = rt.env.iter().find(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR") {
+            let compiled_cache = root.join("zig-global");
+            let seed_dir = Path::new(seed);
+            if compiled_cache.is_dir() && !seed_dir.join(SEED_MANIFEST_FILE).is_file() {
+                let _ = copy_dir_all(&compiled_cache, seed_dir);
+                let _ = write_seed_manifest(seed_dir);
+            }
+        }
         Ok(())
     } else {
         Err(clean(&[out.err, out.out].concat(), &root))
     }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn compile_timeout(lang: &str) -> u64 {

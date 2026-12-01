@@ -106,8 +106,15 @@ pub fn packs_get_question(store: &Store, id: &str, qid: &str) -> Result<Question
         visible_tests: tests,
     })
 }
+pub struct PreparedQuestionRun {
+    pub row: store::PackRow,
+    pub spec: RunSpec,
+    pub work_root: std::path::PathBuf,
+    pub runtime: runtimes::ResolvedRuntime,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_question(
+pub fn prepare_question(
     store: &Store,
     pack_mgr: &PackManager,
     rt_mgr: &RuntimeManager,
@@ -118,7 +125,7 @@ pub fn run_question(
     language: &str,
     source: &str,
     mode: &str,
-) -> Result<RunResult, String> {
+) -> Result<PreparedQuestionRun, String> {
     let mode = match mode {
         "RUN" => Mode::Run,
         "SUBMIT" => Mode::Submit,
@@ -206,11 +213,29 @@ pub fn run_question(
     };
     let root = pack_mgr.root.join("runner");
     fs::create_dir_all(&root).map_err(|e| format!("IO: {e}"))?;
-    let result = runner::run_tests(&spec, &runtime, &root);
-    persist(
-        store, secrets, user_id, &row, qid, language, source, &result,
-    )?;
-    Ok(result)
+    Ok(PreparedQuestionRun {
+        row,
+        spec,
+        work_root: root,
+        runtime,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn persist_attempt(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    user_id: &str,
+    row: &store::PackRow,
+    qid: &str,
+    language: &str,
+    source: &str,
+    result: &RunResult,
+) -> Result<(), String> {
+    if result.verdict == "CANCELLED" {
+        return Ok(());
+    }
+    persist(store, secrets, user_id, row, qid, language, source, result)
 }
 
 /// Phase 05: every RUN/SUBMIT is stored and signed. A SUBMIT that cannot be stored is an error

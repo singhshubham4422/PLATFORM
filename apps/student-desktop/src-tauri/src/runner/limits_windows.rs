@@ -10,6 +10,9 @@ use std::{mem, ptr, time::Duration};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -20,7 +23,10 @@ use windows_sys::Win32::{
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        Threading::{
+            OpenProcess, OpenThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
+            THREAD_SUSPEND_RESUME,
+        },
     },
 };
 
@@ -185,5 +191,39 @@ pub fn assign_job(
             return Err("IO: AssignProcessToJobObject failed".into());
         }
         Ok(guard)
+    }
+}
+
+/// Resumes all threads of a process spawned with `CREATE_SUSPENDED` after it has been
+/// assigned to its Job Object.
+pub fn resume_process(pid: u32) -> Result<(), String> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err("OS: failed to snapshot threads for resume".into());
+        }
+        let mut entry: THREADENTRY32 = mem::zeroed();
+        entry.dwSize = mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0usize;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !th.is_null() {
+                        ResumeThread(th);
+                        CloseHandle(th);
+                        resumed += 1;
+                    }
+                }
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        if resumed == 0 {
+            return Err("OS: no threads found to resume".into());
+        }
+        Ok(())
     }
 }

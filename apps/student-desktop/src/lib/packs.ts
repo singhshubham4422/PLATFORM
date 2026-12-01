@@ -11,7 +11,7 @@ export async function packsList(){desktop();return invoke<PackInfo[]>('packs_lis
 export async function packsRemove(packId:string){desktop();return invoke<void>('packs_remove',{packId});}
 export async function packsListQuestions(packId:string){desktop();return invoke<QuestionSummary[]>('packs_list_questions',{packId});}
 export async function packsGetQuestion(packId:string,questionId:string){desktop();return invoke<QuestionView>('packs_get_question',{packId,questionId});}
-export async function runQuestion(packId:string,questionId:string,language:string,source:string,mode:'RUN'|'SUBMIT'){desktop();return invoke<RunResult>('run_question',{packId,questionId,language,source,mode});}
+export async function runQuestion(packId:string,questionId:string,language:string,source:string,mode:'RUN'|'SUBMIT',runId?:string){desktop();return invoke<RunResult>('run_question', runId ? {packId,questionId,language,source,mode,runId} : {packId,questionId,language,source,mode});}
 export interface PackDownload { url: string; sigUrl: string; sha256: string; size: number; expiresAt: string }
 /** Short-lived signed download links from the broker (C8 `pack-download-url`). RLS decides access. */
 export async function getPackDownloadUrl(packId: string): Promise<PackDownload> {

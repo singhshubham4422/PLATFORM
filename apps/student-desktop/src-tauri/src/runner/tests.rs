@@ -320,14 +320,17 @@ mod probe {
     }
 
     #[test]
-    fn compile_step_isolates_zig_local_cache_and_preserves_global_cache() {
+    fn compile_step_isolates_both_zig_caches_and_rejects_poisoned_seed() {
         let mut rt = runtime("runner_probe.exe", &["env"]);
         rt.compile = Some(vec![rt.run[0].clone(), "env".into()]);
         let work = tempfile::tempdir().unwrap();
-        let global_cache = work.path().join("global-zig");
+        let seed_cache = work.path().join("seed-zig");
+        std::fs::create_dir_all(&seed_cache).unwrap();
+        std::fs::write(seed_cache.join("libc.a"), b"clean-seed-bytes").unwrap();
+        write_seed_manifest(&seed_cache).unwrap();
         rt.env = vec![(
             "ZIG_GLOBAL_CACHE_DIR".into(),
-            global_cache.to_string_lossy().into_owned(),
+            seed_cache.to_string_lossy().into_owned(),
         )];
 
         let exe = std::path::Path::new(&rt.path).join(if cfg!(windows) {
@@ -340,13 +343,100 @@ mod probe {
         cmd1.arg("env");
         minimal_env(&mut cmd1, &rt, run1.path(), true);
         let out1 = String::from_utf8_lossy(&cmd1.output().unwrap().stdout).into_owned();
+        // Both ZIG_GLOBAL_CACHE_DIR and ZIG_LOCAL_CACHE_DIR must be private per run, NOT seed_cache!
         assert!(out1.contains(&format!(
             "ZIG_GLOBAL_CACHE_DIR={}",
-            global_cache.to_string_lossy()
+            run1.path().join("zig-global").to_string_lossy()
         )));
         assert!(out1.contains(&format!(
             "ZIG_LOCAL_CACHE_DIR={}",
             run1.path().join("zig-local").to_string_lossy()
         )));
+        assert_eq!(
+            std::fs::read(run1.path().join("zig-global").join("libc.a")).unwrap(),
+            b"clean-seed-bytes"
+        );
+
+        // Student code poisons the known seed cache directory.
+        std::fs::write(seed_cache.join("libc.a"), b"POISONED").unwrap();
+        std::fs::write(seed_cache.join("student-poison-marker"), b"evil").unwrap();
+
+        // Next compile must reject the poisoned seed and start with a clean private zig-global!
+        let run2 = tempfile::tempdir_in(work.path()).unwrap();
+        let mut cmd2 = std::process::Command::new(&exe);
+        cmd2.arg("env");
+        minimal_env(&mut cmd2, &rt, run2.path(), true);
+        let _ = cmd2.output().unwrap();
+        assert!(
+            !run2
+                .path()
+                .join("zig-global")
+                .join("student-poison-marker")
+                .exists()
+        );
+        assert!(!run2.path().join("zig-global").join("libc.a").exists());
+    }
+
+    #[test]
+    fn cancel_run_stops_sleeping_process_promptly() {
+        let rt = runtime("runner_probe.exe", &["sleep"]);
+        let work = tempfile::tempdir().unwrap();
+        let registry = RunRegistry::default();
+        let flag = registry.register("run-cancel-1");
+        let started = std::time::Instant::now();
+        let cancel_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(registry.cancel("run-cancel-1"));
+        });
+        let res = run_tests_with_cancel(
+            &spec(
+                vec![TestCase {
+                    id: "t1".into(),
+                    input: String::new(),
+                    expected_output: None,
+                    hidden: false,
+                }],
+                Mode::Custom,
+                10_000,
+                128,
+                64,
+            ),
+            &rt,
+            work.path(),
+            &flag,
+        );
+        cancel_handle.join().unwrap();
+        assert_eq!(res.verdict, "CANCELLED");
+        assert!(
+            res.total_time_ms < 5000 && started.elapsed() < Duration::from_secs(15),
+            "cancel took too long: {:?} (run {} ms)",
+            started.elapsed(),
+            res.total_time_ms
+        );
+    }
+
+    #[test]
+    fn grandchild_holding_stdout_does_not_hang_runner() {
+        let rt = runtime("runner_probe.exe", &["children"]);
+        let work = tempfile::tempdir().unwrap();
+        let s = spec(
+            vec![TestCase {
+                id: "t1".into(),
+                input: String::new(),
+                expected_output: None,
+                hidden: false,
+            }],
+            Mode::Custom,
+            250,
+            128,
+            64,
+        );
+        let res = run_tests(&s, &rt, work.path());
+        assert_eq!(res.verdict, "TIME_LIMIT_EXCEEDED");
+        assert!(
+            res.total_time_ms < 3000,
+            "runner hung on grandchild: {} ms",
+            res.total_time_ms
+        );
     }
 }

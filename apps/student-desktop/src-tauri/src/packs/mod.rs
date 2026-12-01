@@ -5,7 +5,8 @@ mod read;
 mod tests;
 pub use install::{packs_import_file, packs_install_from_url};
 pub use question::{
-    packs_get_question, packs_list, packs_list_questions, packs_remove, run_question,
+    packs_get_question, packs_list, packs_list_questions, packs_remove, persist_attempt,
+    prepare_question,
 };
 
 use crate::store::{self, PackRow, Store};

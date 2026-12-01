@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { monaco, registerCompletions } from '../workspace/monaco-setup';
 import { useEditorPreferences } from '../workspace/preferences';
-import { runCustom, type RunResult } from '../lib/runner';
+import { cancelRun, runCustom, type RunResult } from '../lib/runner';
 import { runtimesList, type RuntimeInfo } from '../lib/runtimes';
 import {
   PLAYGROUND_LANGUAGES,
@@ -129,24 +129,31 @@ export function Playground() {
     [language],
   );
 
+  const activeRunId = useRef<string | null>(null);
   const run = useCallback(async () => {
     if (busy) return;
     const source = editorRef.current?.getValue() ?? code;
     savePlaygroundDraft(language, source);
+    const runId = crypto.randomUUID();
+    activeRunId.current = runId;
     setBusy(true);
     setError('');
     setResult(null);
     setMarkers(null);
     try {
-      const r = await runCustom(language, source, stdin, PLAYGROUND_LIMITS);
+      const r = await runCustom(language, source, stdin, PLAYGROUND_LIMITS, runId);
       setResult(r);
       setMarkers(r.compileOutput ?? r.tests[0]?.stderr ?? null);
     } catch (e) {
       setError(friendlyError(e));
     } finally {
+      activeRunId.current = null;
       setBusy(false);
     }
   }, [busy, code, language, stdin, setMarkers]);
+  const stop = () => {
+    if (activeRunId.current) void cancelRun(activeRunId.current);
+  };
   runRef.current = () => void run();
 
   const switchLanguage = (next: LanguageId) => {
@@ -303,6 +310,11 @@ export function Playground() {
           >
             <Play size={15} /> {busy ? `Running… ${elapsed}s` : 'Run'}
           </button>
+          {busy && (
+            <button className="btn" onClick={stop} title="Stop running program">
+              Stop
+            </button>
+          )}
         </div>
       </header>
 
