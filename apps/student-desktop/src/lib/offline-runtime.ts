@@ -6,6 +6,11 @@ import * as store from './offline-store';
 import { installPackFromBroker, listCatalog, packsList } from './packs';
 
 let engine: OfflineSync | null = null;
+let expectedUser: string | null = null;
+
+export function setSyncExpectedUser(userId: string | null): void {
+  expectedUser = userId;
+}
 
 export function getOfflineSync(): OfflineSync {
   if (engine) return engine;
@@ -14,6 +19,7 @@ export function getOfflineSync(): OfflineSync {
     broker: (name, body) => callBroker(name, body),
     fetchImpl: (...args) => fetch(...args),
     isOnline: () => navigator.onLine,
+    expectedUserId: () => expectedUser,
     store: {
       attemptsDue: store.attemptsDue,
       attemptsAck: store.attemptsAck,

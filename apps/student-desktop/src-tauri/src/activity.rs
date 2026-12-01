@@ -58,6 +58,7 @@ fn io<E: std::fmt::Display>(e: E) -> String {
 pub fn append(
     conn: &mut Connection,
     secrets: &dyn SecretStore,
+    user_id: &str,
     events: Vec<Value>,
 ) -> Result<usize, String> {
     let dev = device::ensure(conn, secrets)?;
@@ -70,12 +71,18 @@ pub fn append(
         };
         let id = obj.get("eventId").and_then(Value::as_str).unwrap_or("");
         let ty = obj.get("eventType").and_then(Value::as_str).unwrap_or("");
-        if id.is_empty() || id.len() > 64 || !EVENT_TYPES.contains(&ty) {
+        let ev_user = obj.get("userId").and_then(Value::as_str);
+        if id.is_empty()
+            || id.len() > 64
+            || !EVENT_TYPES.contains(&ty)
+            || (ev_user.is_some() && ev_user != Some(user_id))
+        {
             rejected += 1;
             continue;
         }
         let id = id.to_owned();
         let seq = device::next_seq(&tx).map_err(io)?;
+        obj.insert("userId".into(), json!(user_id));
         obj.insert("seq".into(), json!(seq));
         obj.insert("deviceId".into(), json!(dev.device_id));
         obj.insert("schemaVersion".into(), json!(2));
@@ -86,8 +93,8 @@ pub fn append(
         }
         stored += tx
             .execute(
-                "INSERT OR IGNORE INTO activity_events (event_id, seq, payload_json) VALUES (?1, ?2, ?3)",
-                params![id, seq, payload],
+                "INSERT OR IGNORE INTO activity_events (event_id, user_id, seq, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                params![id, user_id, seq, payload],
             )
             .map_err(io)?;
     }
@@ -95,17 +102,17 @@ pub fn append(
     if rejected > 0 {
         log::warn!("activity: rejected {rejected} invalid event(s)");
     }
-    let merged = compact(conn, PENDING_LIMIT)?;
+    let merged = compact(conn, user_id, PENDING_LIMIT)?;
     if merged > 0 {
         log::warn!("activity: merged {merged} old code_changed event(s) into hourly summaries");
     }
     Ok(stored)
 }
 
-fn pending(conn: &Connection) -> rusqlite::Result<i64> {
+fn pending(conn: &Connection, user_id: &str) -> rusqlite::Result<i64> {
     conn.query_row(
-        "SELECT COUNT(*) FROM activity_events WHERE batch_id IS NULL",
-        [],
+        "SELECT COUNT(*) FROM activity_events WHERE user_id = ?1 AND batch_id IS NULL",
+        [user_id],
         |r| r.get(0),
     )
 }
@@ -120,8 +127,8 @@ struct Group {
 
 /// Merges the oldest pending `code_changed` events when more than `limit` events are pending.
 /// Returns the number of events removed by merging.
-pub fn compact(conn: &mut Connection, limit: i64) -> Result<usize, String> {
-    if pending(conn).map_err(io)? <= limit {
+pub fn compact(conn: &mut Connection, user_id: &str, limit: i64) -> Result<usize, String> {
+    if pending(conn, user_id).map_err(io)? <= limit {
         return Ok(0);
     }
     let tx = conn.transaction().map_err(io)?;
@@ -129,14 +136,16 @@ pub fn compact(conn: &mut Connection, limit: i64) -> Result<usize, String> {
         let mut s = tx
             .prepare(
                 "SELECT event_id, seq, payload_json FROM activity_events
-                 WHERE batch_id IS NULL AND json_extract(payload_json, '$.eventType') = 'code_changed'
-                 ORDER BY seq LIMIT ?1",
+                 WHERE user_id = ?1 AND batch_id IS NULL AND json_extract(payload_json, '$.eventType') = 'code_changed'
+                 ORDER BY seq LIMIT ?2",
             )
             .map_err(io)?;
-        s.query_map([MERGE_CHUNK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(io)?
-            .collect::<Result<_, _>>()
-            .map_err(io)?
+        s.query_map(params![user_id, MERGE_CHUNK], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(io)?
+        .collect::<Result<_, _>>()
+        .map_err(io)?
     };
     let key_fields = [
         "userId",
@@ -203,8 +212,8 @@ pub fn compact(conn: &mut Connection, limit: i64) -> Result<usize, String> {
             json!({ "insertedChars": sums[0], "deletedChars": sums[1], "burstMs": sums[2] }),
         );
         tx.execute(
-            "INSERT INTO activity_events (event_id, seq, payload_json) VALUES (?1, ?2, ?3)",
-            params![new_id, seq, Value::Object(first).to_string()],
+            "INSERT INTO activity_events (event_id, user_id, seq, payload_json) VALUES (?1, ?2, ?3, ?4)",
+            params![new_id, user_id, seq, Value::Object(first).to_string()],
         )
         .map_err(io)?;
     }
@@ -213,12 +222,16 @@ pub fn compact(conn: &mut Connection, limit: i64) -> Result<usize, String> {
 }
 
 /// Returns the oldest unuploaded batch, or seals up to `max_events` pending events into a new one.
-pub fn seal_batch(conn: &mut Connection, max_events: i64) -> Result<Option<SealedBatch>, String> {
+pub fn seal_batch(
+    conn: &mut Connection,
+    user_id: &str,
+    max_events: i64,
+) -> Result<Option<SealedBatch>, String> {
     let existing = conn
         .query_row(
             "SELECT batch_id, gz, sha256, event_count FROM activity_batches
-             WHERE uploaded_at IS NULL ORDER BY created_at, rowid LIMIT 1",
-            [],
+             WHERE user_id = ?1 AND uploaded_at IS NULL ORDER BY created_at, rowid LIMIT 1",
+            [user_id],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -243,10 +256,10 @@ pub fn seal_batch(conn: &mut Connection, max_events: i64) -> Result<Option<Seale
     let rows: Vec<(String, String)> = {
         let mut s = tx
             .prepare(
-                "SELECT event_id, payload_json FROM activity_events WHERE batch_id IS NULL ORDER BY seq LIMIT ?1",
+                "SELECT event_id, payload_json FROM activity_events WHERE user_id = ?1 AND batch_id IS NULL ORDER BY seq LIMIT ?2",
             )
             .map_err(io)?;
-        s.query_map([max_events.clamp(1, 20_000)], |r| {
+        s.query_map(params![user_id, max_events.clamp(1, 20_000)], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .map_err(io)?
@@ -265,15 +278,15 @@ pub fn seal_batch(conn: &mut Connection, max_events: i64) -> Result<Option<Seale
     let sha256 = crate::attempts::sha256_hex(&gz);
     let batch_id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO activity_batches (batch_id, created_at, event_count, sha256, gz)
-         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?2, ?3, ?4)",
-        params![batch_id, rows.len() as i64, sha256, gz],
+        "INSERT INTO activity_batches (batch_id, user_id, created_at, event_count, sha256, gz)
+         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?3, ?4, ?5)",
+        params![batch_id, user_id, rows.len() as i64, sha256, gz],
     )
     .map_err(io)?;
     for (id, _) in &rows {
         tx.execute(
-            "UPDATE activity_events SET batch_id = ?1 WHERE event_id = ?2",
-            params![batch_id, id],
+            "UPDATE activity_events SET batch_id = ?1 WHERE user_id = ?2 AND event_id = ?3",
+            params![batch_id, user_id, id],
         )
         .map_err(io)?;
     }
@@ -288,17 +301,17 @@ pub fn seal_batch(conn: &mut Connection, max_events: i64) -> Result<Option<Seale
 }
 
 /// Marks a batch uploaded and deletes its events and bytes.
-pub fn ack_batch(conn: &mut Connection, batch_id: &str) -> Result<(), String> {
+pub fn ack_batch(conn: &mut Connection, user_id: &str, batch_id: &str) -> Result<(), String> {
     let tx = conn.transaction().map_err(io)?;
     tx.execute(
         "UPDATE activity_batches SET uploaded_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), gz = NULL
-         WHERE batch_id = ?1",
-        [batch_id],
+         WHERE user_id = ?1 AND batch_id = ?2",
+        params![user_id, batch_id],
     )
     .map_err(io)?;
     tx.execute(
-        "DELETE FROM activity_events WHERE batch_id = ?1",
-        [batch_id],
+        "DELETE FROM activity_events WHERE user_id = ?1 AND batch_id = ?2",
+        params![user_id, batch_id],
     )
     .map_err(io)?;
     tx.commit().map_err(io)
@@ -311,12 +324,16 @@ pub struct ActivityCounts {
     pub pending_batches: i64,
 }
 
-pub fn counts(conn: &Connection) -> rusqlite::Result<ActivityCounts> {
+pub fn counts(conn: &Connection, user_id: &str) -> rusqlite::Result<ActivityCounts> {
     Ok(ActivityCounts {
-        pending_events: conn.query_row("SELECT COUNT(*) FROM activity_events", [], |r| r.get(0))?,
+        pending_events: conn.query_row(
+            "SELECT COUNT(*) FROM activity_events WHERE user_id = ?1",
+            [user_id],
+            |r| r.get(0),
+        )?,
         pending_batches: conn.query_row(
-            "SELECT COUNT(*) FROM activity_batches WHERE uploaded_at IS NULL",
-            [],
+            "SELECT COUNT(*) FROM activity_batches WHERE user_id = ?1 AND uploaded_at IS NULL",
+            [user_id],
             |r| r.get(0),
         )?,
     })
@@ -359,6 +376,7 @@ mod tests {
         let n = append(
             &mut c,
             &s,
+            "u1",
             vec![
                 ev(
                     "e1",
@@ -384,7 +402,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 2);
-        let b = seal_batch(&mut c, 100).unwrap().unwrap();
+        assert!(seal_batch(&mut c, "u2", 100).unwrap().is_none());
+        let b = seal_batch(&mut c, "u1", 100).unwrap().unwrap();
         let lines = unzip(&b.gz_base64);
         assert_eq!(lines.len(), 2);
         let dev = device::ensure(&c, &s).unwrap();
@@ -407,6 +426,7 @@ mod tests {
         append(
             &mut c,
             &s,
+            "u1",
             vec![ev(
                 "e1",
                 "draft_saved",
@@ -415,10 +435,11 @@ mod tests {
             )],
         )
         .unwrap();
-        let a = seal_batch(&mut c, 100).unwrap().unwrap();
+        let a = seal_batch(&mut c, "u1", 100).unwrap().unwrap();
         append(
             &mut c,
             &s,
+            "u1",
             vec![ev(
                 "e2",
                 "draft_saved",
@@ -427,16 +448,21 @@ mod tests {
             )],
         )
         .unwrap();
-        let again = seal_batch(&mut c, 100).unwrap().unwrap();
+        let again = seal_batch(&mut c, "u1", 100).unwrap().unwrap();
         assert_eq!(a, again);
-        ack_batch(&mut c, &a.batch_id).unwrap();
-        let next = seal_batch(&mut c, 100).unwrap().unwrap();
+        ack_batch(&mut c, "u2", &a.batch_id).unwrap();
+        assert_eq!(
+            seal_batch(&mut c, "u1", 100).unwrap().unwrap().batch_id,
+            a.batch_id
+        );
+        ack_batch(&mut c, "u1", &a.batch_id).unwrap();
+        let next = seal_batch(&mut c, "u1", 100).unwrap().unwrap();
         assert_ne!(next.batch_id, a.batch_id);
         assert_eq!(unzip(&next.gz_base64)[0]["eventId"], json!("e2"));
-        ack_batch(&mut c, &next.batch_id).unwrap();
-        assert!(seal_batch(&mut c, 100).unwrap().is_none());
+        ack_batch(&mut c, "u1", &next.batch_id).unwrap();
+        assert!(seal_batch(&mut c, "u1", 100).unwrap().is_none());
         assert_eq!(
-            counts(&c).unwrap(),
+            counts(&c, "u1").unwrap(),
             ActivityCounts {
                 pending_events: 0,
                 pending_batches: 0
@@ -463,10 +489,10 @@ mod tests {
             "2026-11-25T10:06:00.000Z",
             json!({"attemptId":"a","verdict":"ACCEPTED","passed":1,"total":1}),
         ));
-        append(&mut c, &s, evs).unwrap();
-        assert_eq!(compact(&mut c, 100).unwrap(), 0);
-        assert_eq!(compact(&mut c, 2).unwrap(), 4);
-        let b = seal_batch(&mut c, 100).unwrap().unwrap();
+        append(&mut c, &s, "u1", evs).unwrap();
+        assert_eq!(compact(&mut c, "u1", 100).unwrap(), 0);
+        assert_eq!(compact(&mut c, "u1", 2).unwrap(), 4);
+        let b = seal_batch(&mut c, "u1", 100).unwrap().unwrap();
         let lines = unzip(&b.gz_base64);
         assert_eq!(lines.len(), 2);
         let merged = lines

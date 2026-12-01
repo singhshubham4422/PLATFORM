@@ -112,6 +112,7 @@ pub fn run_question(
     pack_mgr: &PackManager,
     rt_mgr: &RuntimeManager,
     secrets: &dyn SecretStore,
+    user_id: &str,
     id: &str,
     qid: &str,
     language: &str,
@@ -137,9 +138,9 @@ pub fn run_question(
             .0
             .lock()
             .map_err(|_| "IO: local database lock poisoned".to_string())?;
-        assessment::check_can_run(&c, secrets, &aid, &info, assessment::now_ms())?;
+        assessment::check_can_run(&c, secrets, user_id, &aid, &info, assessment::now_ms())?;
         if mode == Mode::Submit {
-            assessment::check_attempts(&c, &aid, qid, &info)?;
+            assessment::check_attempts(&c, user_id, &aid, qid, &info)?;
         }
         Some((aid, info))
     } else {
@@ -174,7 +175,9 @@ pub fn run_question(
         let bytes = d.files.get(hpath).ok_or("UNSAFE_ARCHIVE")?;
         match (&assessment, hpath.ends_with(".hidden.enc")) {
             (Some((aid, info)), true) => {
-                tests.extend(assessment::hidden_tests(bytes, secrets, aid, info)?);
+                tests.extend(assessment::hidden_tests(
+                    bytes, secrets, user_id, aid, info,
+                )?);
             }
             (None, false) if hpath.ends_with(".hidden.json") => {
                 let hidden: serde_json::Value =
@@ -204,15 +207,19 @@ pub fn run_question(
     let root = pack_mgr.root.join("runner");
     fs::create_dir_all(&root).map_err(|e| format!("IO: {e}"))?;
     let result = runner::run_tests(&spec, &runtime, &root);
-    persist(store, secrets, &row, qid, language, source, &result)?;
+    persist(
+        store, secrets, user_id, &row, qid, language, source, &result,
+    )?;
     Ok(result)
 }
 
 /// Phase 05: every RUN/SUBMIT is stored and signed. A SUBMIT that cannot be stored is an error
 /// (the student must not believe it was saved); a RUN storage failure is only logged.
+#[allow(clippy::too_many_arguments)]
 fn persist(
     store: &Store,
     secrets: &dyn SecretStore,
+    user_id: &str,
     row: &store::PackRow,
     qid: &str,
     language: &str,
@@ -220,6 +227,7 @@ fn persist(
     result: &RunResult,
 ) -> Result<(), String> {
     let ctx = attempts::AttemptContext {
+        user_id,
         pack_id: &row.pack_id,
         question_id: qid,
         assessment_id: row.assessment_id.as_deref(),

@@ -6,9 +6,10 @@ import { AssessmentView } from '../platform/AssessmentView';
 import { PlatformHome } from '../platform/PlatformHome';
 import { getSupabase, loadProfileDetailed, type StudentProfile } from '../lib/supabase-client';
 import { flushActivity, queueActivity, setActivityIdentity } from '../lib/activity-queue';
-import { getOfflineSync } from '../lib/offline-runtime';
+import { getOfflineSync, setSyncExpectedUser } from '../lib/offline-runtime';
 import { offlineConfig } from '../lib/offline-config';
-import { getCursor, setCursor } from '../lib/offline-store';
+import { getCursor, setActiveUser, setCursor } from '../lib/offline-store';
+import { setBrowserStoreUser } from '../lib/local-store';
 
 const PROFILE_CURSOR = 'profile:v1';
 
@@ -42,13 +43,18 @@ export const OfflineApp: React.FC = () => {
         const sb = getSupabase();
         const { data: sessionData } = await sb.auth.getSession();
         const sessionUser = sessionData.session?.user;
+        if (!sessionUser) {
+          await setActiveUser(null);
+          setBrowserStoreUser(null);
+          setSyncExpectedUser(null);
+          return;
+        }
+        await setActiveUser(sessionUser.id);
+        setBrowserStoreUser(sessionUser.id);
+        setSyncExpectedUser(sessionUser.id);
         const cached = JSON.parse(
           (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
         ) as StudentProfile | null;
-
-        if (!sessionUser) {
-          return;
-        }
         // Restore cached profile immediately if it matches the stored session so offline or slow
         // startup never flashes the login screen or blocks access to downloaded courses.
         if (cached?.id === sessionUser.id && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
@@ -127,7 +133,11 @@ export const OfflineApp: React.FC = () => {
     await flushActivity().catch(() => undefined);
     await sync.syncNow().catch(() => undefined);
     setActivityIdentity(null);
+    sync.cancel();
+    setSyncExpectedUser(null);
     await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
+    await setActiveUser(null).catch(() => undefined);
+    setBrowserStoreUser(null);
     await getSupabase()
       .auth.signOut({ scope: 'local' })
       .catch(() => undefined);
@@ -153,7 +163,10 @@ export const OfflineApp: React.FC = () => {
   if (!profile) {
     return (
       <SupabaseLogin
-        onSuccess={(p) => {
+        onSuccess={async (p) => {
+          await setActiveUser(p.id);
+          setBrowserStoreUser(p.id);
+          setSyncExpectedUser(p.id);
           // Keep a local copy of the profile so the app opens offline next time.
           void setCursor(PROFILE_CURSOR, JSON.stringify(p)).catch(() => undefined);
           setProfile(p);

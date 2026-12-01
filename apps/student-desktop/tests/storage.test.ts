@@ -22,6 +22,8 @@ vi.mock('../src/lib/coding-api', () => ({
 
 async function fresh() {
   vi.resetModules();
+  const localStore = await import('../src/lib/local-store');
+  localStore.setBrowserStoreUser('test-user');
   const outbox = await import('../src/lib/outbox');
   await outbox.initOutbox();
   return outbox;

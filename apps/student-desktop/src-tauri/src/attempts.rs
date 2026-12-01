@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "camelCase")]
 pub struct AttemptRow {
     pub attempt_id: String,
+    pub user_id: String,
     pub pack_id: String,
     pub question_id: String,
     pub assessment_id: Option<String>,
@@ -38,6 +39,7 @@ pub struct AttemptRow {
 }
 
 pub struct AttemptContext<'a> {
+    pub user_id: &'a str,
     pub pack_id: &'a str,
     pub question_id: &'a str,
     pub assessment_id: Option<&'a str>,
@@ -102,6 +104,7 @@ pub fn record(
     let seq = device::next_seq(&tx).map_err(|e| format!("IO: {e}"))?;
     let mut row = AttemptRow {
         attempt_id: result.attempt_id.clone(),
+        user_id: ctx.user_id.into(),
         pack_id: ctx.pack_id.into(),
         question_id: ctx.question_id.into(),
         assessment_id: ctx.assessment_id.map(str::to_owned),
@@ -124,12 +127,13 @@ pub fn record(
     };
     row.signature = device::sign(secrets, canonical_json(&row).as_bytes());
     tx.execute(
-        "INSERT INTO attempts (attempt_id, pack_id, question_id, assessment_id, language, mode, source,
+        "INSERT INTO attempts (attempt_id, user_id, pack_id, question_id, assessment_id, language, mode, source,
             source_sha256, verdict, passed, total, total_time_ms, results_json, started_at, finished_at,
             monotonic_seq, signature, device_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             row.attempt_id,
+            row.user_id,
             row.pack_id,
             row.question_id,
             row.assessment_id,
@@ -154,68 +158,72 @@ pub fn record(
     Ok(Some(row))
 }
 
-const COLUMNS: &str = "attempt_id, pack_id, question_id, assessment_id, language, mode, source, source_sha256,
+const COLUMNS: &str = "attempt_id, user_id, pack_id, question_id, assessment_id, language, mode, source, source_sha256,
     verdict, passed, total, total_time_ms, results_json, started_at, finished_at, monotonic_seq, signature,
     device_id, synced_at, sync_error";
 
 fn map(r: &rusqlite::Row) -> rusqlite::Result<AttemptRow> {
-    let results: String = r.get(12)?;
+    let results: String = r.get(13)?;
     Ok(AttemptRow {
         attempt_id: r.get(0)?,
-        pack_id: r.get(1)?,
-        question_id: r.get(2)?,
-        assessment_id: r.get(3)?,
-        language: r.get(4)?,
-        mode: r.get(5)?,
-        source: r.get(6)?,
-        source_sha256: r.get(7)?,
-        verdict: r.get(8)?,
-        passed: r.get(9)?,
-        total: r.get(10)?,
-        total_time_ms: r.get(11)?,
+        user_id: r.get(1)?,
+        pack_id: r.get(2)?,
+        question_id: r.get(3)?,
+        assessment_id: r.get(4)?,
+        language: r.get(5)?,
+        mode: r.get(6)?,
+        source: r.get(7)?,
+        source_sha256: r.get(8)?,
+        verdict: r.get(9)?,
+        passed: r.get(10)?,
+        total: r.get(11)?,
+        total_time_ms: r.get(12)?,
         results: serde_json::from_str(&results).unwrap_or(serde_json::Value::Array(vec![])),
-        started_at: r.get(13)?,
-        finished_at: r.get(14)?,
-        monotonic_seq: r.get(15)?,
-        signature: r.get(16)?,
-        device_id: r.get(17)?,
-        synced_at: r.get(18)?,
-        sync_error: r.get(19)?,
+        started_at: r.get(14)?,
+        finished_at: r.get(15)?,
+        monotonic_seq: r.get(16)?,
+        signature: r.get(17)?,
+        device_id: r.get(18)?,
+        synced_at: r.get(19)?,
+        sync_error: r.get(20)?,
     })
 }
 
 /// Newest first, at most 200. Filters are optional.
 pub fn list(
     conn: &Connection,
+    user_id: &str,
     pack_id: Option<&str>,
     question_id: Option<&str>,
 ) -> rusqlite::Result<Vec<AttemptRow>> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM attempts WHERE (?1 IS NULL OR pack_id = ?1) AND (?2 IS NULL OR question_id = ?2)
+        "SELECT {COLUMNS} FROM attempts WHERE user_id = ?1 AND (?2 IS NULL OR pack_id = ?2) AND (?3 IS NULL OR question_id = ?3)
          ORDER BY monotonic_seq DESC LIMIT 200"
     );
     let mut s = conn.prepare(&sql)?;
-    s.query_map(params![pack_id, question_id], map)?.collect()
+    s.query_map(params![user_id, pack_id, question_id], map)?
+        .collect()
 }
 
 /// Unsynced, unparked SUBMIT attempts, oldest first. RUN attempts never sync.
-pub fn due(conn: &Connection, limit: i64) -> rusqlite::Result<Vec<AttemptRow>> {
+pub fn due(conn: &Connection, user_id: &str, limit: i64) -> rusqlite::Result<Vec<AttemptRow>> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM attempts WHERE mode = 'SUBMIT' AND synced_at IS NULL AND sync_error IS NULL
-         ORDER BY monotonic_seq ASC LIMIT ?1"
+        "SELECT {COLUMNS} FROM attempts WHERE user_id = ?1 AND mode = 'SUBMIT' AND synced_at IS NULL AND sync_error IS NULL
+         ORDER BY monotonic_seq ASC LIMIT ?2"
     );
     let mut s = conn.prepare(&sql)?;
-    s.query_map([limit.clamp(1, 200)], map)?.collect()
+    s.query_map(params![user_id, limit.clamp(1, 200)], map)?
+        .collect()
 }
 
-pub fn ack(conn: &mut Connection, ids: &[String]) -> rusqlite::Result<usize> {
+pub fn ack(conn: &mut Connection, user_id: &str, ids: &[String]) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     let mut n = 0;
     for id in ids {
         n += tx.execute(
             "UPDATE attempts SET synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), sync_error = NULL
-             WHERE attempt_id = ?1 AND synced_at IS NULL",
-            [id],
+             WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
+            params![user_id, id],
         )?;
     }
     tx.commit()?;
@@ -223,22 +231,23 @@ pub fn ack(conn: &mut Connection, ids: &[String]) -> rusqlite::Result<usize> {
 }
 
 /// Parks an attempt the server permanently refused (shown to the student; not retried).
-pub fn park(conn: &Connection, id: &str, error: &str) -> rusqlite::Result<usize> {
+pub fn park(conn: &Connection, user_id: &str, id: &str, error: &str) -> rusqlite::Result<usize> {
     let error: String = error.chars().take(200).collect();
     conn.execute(
-        "UPDATE attempts SET sync_error = ?2 WHERE attempt_id = ?1 AND synced_at IS NULL",
-        params![id, error],
+        "UPDATE attempts SET sync_error = ?3 WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
+        params![user_id, id, error],
     )
 }
 
 pub fn count_submits(
     conn: &Connection,
+    user_id: &str,
     assessment_id: &str,
     question_id: &str,
 ) -> rusqlite::Result<i64> {
     conn.query_row(
-        "SELECT COUNT(*) FROM attempts WHERE mode = 'SUBMIT' AND assessment_id = ?1 AND question_id = ?2",
-        params![assessment_id, question_id],
+        "SELECT COUNT(*) FROM attempts WHERE user_id = ?1 AND mode = 'SUBMIT' AND assessment_id = ?2 AND question_id = ?3",
+        params![user_id, assessment_id, question_id],
         |r| r.get(0),
     )
 }
@@ -298,6 +307,7 @@ mod tests {
 
     fn ctx() -> AttemptContext<'static> {
         AttemptContext {
+            user_id: "user-a",
             pack_id: "c0000000-0000-4000-8000-000000000001@1",
             question_id: "q0000000-0000-4000-8000-000000000001",
             assessment_id: None,
@@ -322,9 +332,11 @@ mod tests {
                 .is_none()
         );
         assert_eq!(run.source_sha256.len(), 64);
-        let all = list(&c, None, None).unwrap();
+        let all = list(&c, "user-a", None, None).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].attempt_id, "a2");
+        assert!(list(&c, "user-b", None, None).unwrap().is_empty());
+        assert!(due(&c, "user-b", 50).unwrap().is_empty());
         let dump: String = c
             .query_row(
                 "SELECT group_concat(results_json, '|') FROM attempts",
@@ -335,7 +347,7 @@ mod tests {
         assert!(!dump.contains("SECRET"), "hidden data leaked: {dump}");
         assert!(dump.contains("\"stdout\":\"1\""));
         // Only SUBMIT is due for sync.
-        let due_rows = due(&c, 50).unwrap();
+        let due_rows = due(&c, "user-a", 50).unwrap();
         assert_eq!(due_rows.len(), 1);
         assert_eq!(due_rows[0].attempt_id, "a2");
     }
@@ -348,6 +360,7 @@ mod tests {
     fn canonical_json_matches_server_fixture() {
         let row = AttemptRow {
             attempt_id: "a1".into(),
+            user_id: "user-a".into(),
             pack_id: "e@1".into(),
             question_id: "q".into(),
             assessment_id: Some("e".into()),
@@ -412,23 +425,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(a.monotonic_seq < b.monotonic_seq && b.monotonic_seq < d.monotonic_seq);
-        assert_eq!(ack(&mut c, &["a1".into()]).unwrap(), 1);
-        assert_eq!(ack(&mut c, &["a1".into()]).unwrap(), 0);
-        park(&c, "a2", "INVALID_ATTEMPT").unwrap();
-        let ids: Vec<_> = due(&c, 50)
+        assert_eq!(ack(&mut c, "user-b", &["a1".into()]).unwrap(), 0);
+        assert_eq!(ack(&mut c, "user-a", &["a1".into()]).unwrap(), 1);
+        assert_eq!(ack(&mut c, "user-a", &["a1".into()]).unwrap(), 0);
+        park(&c, "user-a", "a2", "INVALID_ATTEMPT").unwrap();
+        let ids: Vec<_> = due(&c, "user-a", 50)
             .unwrap()
             .into_iter()
             .map(|r| r.attempt_id)
             .collect();
         assert_eq!(ids, vec!["a3"]);
         assert_eq!(
-            list(&c, None, Some("q0000000-0000-4000-8000-000000000001"))
-                .unwrap()
-                .iter()
-                .find(|r| r.attempt_id == "a2")
-                .unwrap()
-                .sync_error
-                .as_deref(),
+            list(
+                &c,
+                "user-a",
+                None,
+                Some("q0000000-0000-4000-8000-000000000001")
+            )
+            .unwrap()
+            .iter()
+            .find(|r| r.attempt_id == "a2")
+            .unwrap()
+            .sync_error
+            .as_deref(),
             Some("INVALID_ATTEMPT")
         );
     }

@@ -154,7 +154,7 @@ function normalizeAttempt(raw) {
     passed:pick('passed'), total:pick('total'), totalTimeMs:pick('totalTimeMs','total_time_ms'),
     resultsJson:pick('resultsJson','results_json'), source:pick('source'), startedAt:pick('startedAt','started_at'),
     finishedAt:pick('finishedAt','finished_at'), monotonicSeq:pick('monotonicSeq','monotonic_seq'),
-    deviceId:pick('deviceId','device_id'), signature:pick('signature'),
+    deviceId:pick('deviceId','device_id'), signature:pick('signature'), userId:pick('userId','user_id'),
   };
 }
 
@@ -212,6 +212,7 @@ export async function submitAssessmentAttempts({ request, body, env, createClien
   for (const a of attempts) {
     const id = typeof a.attemptId === 'string' ? a.attemptId : null;
     if (existing.has(id)) { duplicates.push(id); continue; }
+    if (a.userId !== undefined && a.userId !== user.id) { rejected.push({ id, error:'OWNER_MISMATCH' }); continue; }
     const shapeError = attemptShapeError(a);
     if (shapeError) { rejected.push({ id, error:shapeError }); continue; }
     const assessment = assessments.get(a.assessmentId);

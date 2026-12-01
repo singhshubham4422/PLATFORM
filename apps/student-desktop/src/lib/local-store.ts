@@ -80,9 +80,22 @@ interface BrowserOp extends OutboxItem {
   state: 'PENDING' | 'FAILED_PERMANENT';
 }
 
+let browserStoreUserId: string | null = null;
+export function setBrowserStoreUser(userId: string | null): void {
+  browserStoreUserId = userId;
+}
+
 /** Same semantics as the SQLite store, persisted in localStorage (non-Tauri contexts only). */
 export class BrowserStore implements LocalStore {
   readonly kind = 'browser' as const;
+  private draftsKey(): string {
+    if (!browserStoreUserId) throw new Error('AUTH_REQUIRED: No active user session');
+    return `lp_store_drafts:${browserStoreUserId}`;
+  }
+  private outboxKey(): string {
+    if (!browserStoreUserId) throw new Error('AUTH_REQUIRED: No active user session');
+    return `lp_store_outbox:${browserStoreUserId}`;
+  }
   private read<T>(key: string): T[] {
     try {
       return JSON.parse(localStorage.getItem(key) ?? '[]') as T[];
@@ -96,41 +109,46 @@ export class BrowserStore implements LocalStore {
   private key = (d: { questionId: string; assignmentId: string | null; language: string }) => `${d.questionId}|${d.assignmentId ?? ''}|${d.language}`;
 
   async saveDraft(questionId: string, assignmentId: string | null, language: string, content: string) {
-    const all = this.read<StoredDraft>('lp_store_drafts');
+    const k = this.draftsKey();
+    const all = this.read<StoredDraft>(k);
     const prev = all.find((d) => this.key(d) === this.key({ questionId, assignmentId, language }));
     const draft: StoredDraft = { questionId, assignmentId, language, content, updatedAt: new Date().toISOString(), synced: false, revision: (prev?.revision ?? 0) + 1 };
-    this.write('lp_store_drafts', [...all.filter((d) => d !== prev), draft]);
+    this.write(k, [...all.filter((d) => d !== prev), draft]);
     return draft;
   }
   async listDrafts() {
-    return this.read<StoredDraft>('lp_store_drafts');
+    return this.read<StoredDraft>(this.draftsKey());
   }
   async markDraftSynced(questionId: string, assignmentId: string | null, language: string, revision: number) {
+    const dk = this.draftsKey();
     const k = this.key({ questionId, assignmentId, language });
-    this.write('lp_store_drafts', this.read<StoredDraft>('lp_store_drafts').map((d) => (this.key(d) === k && d.revision === revision ? { ...d, synced: true } : d)));
+    this.write(dk, this.read<StoredDraft>(dk).map((d) => (this.key(d) === k && d.revision === revision ? { ...d, synced: true } : d)));
   }
   async enqueue(operationId: string, operationType: OperationType, _entityId: string | null, payload: unknown) {
-    const ops = this.read<BrowserOp>('lp_store_outbox');
+    const ok = this.outboxKey();
+    const ops = this.read<BrowserOp>(ok);
     if (ops.some((o) => o.operationId === operationId)) return false;
     ops.push({ operationId, operationType, payloadJson: JSON.stringify(payload), attemptCount: 0, createdAt: Date.now(), nextAttemptAt: 0, state: 'PENDING' });
-    this.write('lp_store_outbox', ops);
+    this.write(ok, ops);
     return true;
   }
   async due(type: OperationType, limit: number) {
     const now = Date.now();
-    return this.read<BrowserOp>('lp_store_outbox')
+    return this.read<BrowserOp>(this.outboxKey())
       .filter((o) => o.operationType === type && o.state === 'PENDING' && o.nextAttemptAt <= now)
       .sort((a, b) => a.createdAt - b.createdAt)
       .slice(0, limit);
   }
   async ack(ids: string[]) {
+    const ok = this.outboxKey();
     const set = new Set(ids);
-    this.write('lp_store_outbox', this.read<BrowserOp>('lp_store_outbox').filter((o) => !set.has(o.operationId)));
+    this.write(ok, this.read<BrowserOp>(ok).filter((o) => !set.has(o.operationId)));
   }
   async fail(operationId: string, errorCode: string, permanent: boolean) {
+    const ok = this.outboxKey();
     this.write(
-      'lp_store_outbox',
-      this.read<BrowserOp>('lp_store_outbox').map((o) =>
+      ok,
+      this.read<BrowserOp>(ok).map((o) =>
         o.operationId !== operationId
           ? o
           : {
@@ -144,13 +162,13 @@ export class BrowserStore implements LocalStore {
     );
   }
   async counts() {
-    const ops = this.read<BrowserOp>('lp_store_outbox');
+    const ops = this.read<BrowserOp>(this.outboxKey());
     const pending = (t: OperationType) => ops.filter((o) => o.operationType === t && o.state === 'PENDING').length;
     return {
       events: pending('EVENT'),
       snapshots: pending('SNAPSHOT'),
       submissions: pending('SUBMISSION'),
-      unsyncedDrafts: this.read<StoredDraft>('lp_store_drafts').filter((d) => !d.synced).length,
+      unsyncedDrafts: this.read<StoredDraft>(this.draftsKey()).filter((d) => !d.synced).length,
       failed: ops.filter((o) => o.state === 'FAILED_PERMANENT').length,
     };
   }

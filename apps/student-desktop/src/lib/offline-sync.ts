@@ -37,7 +37,7 @@ interface PgResult<T = unknown> {
 
 /** The small part of supabase-js the engine needs (easy to mock). */
 export interface SyncSupabase {
-  auth: { getSession(): Promise<{ data: { session: { access_token: string } | null } }> };
+  auth: { getSession(): Promise<{ data: { session: { access_token: string; user?: { id: string } } | null } }> };
   from(table: string): {
     upsert(rows: unknown[], opts: { onConflict: string; ignoreDuplicates: boolean }): PromiseLike<PgResult>;
     select(cols: string): { eq(col: string, v: unknown): PromiseLike<PgResult<unknown[]>> };
@@ -49,6 +49,7 @@ export interface SyncDeps {
   broker: <T>(name: string, body: unknown) => Promise<T>;
   fetchImpl: typeof fetch;
   isOnline: () => boolean;
+  expectedUserId?: () => string | null;
   store: {
     attemptsDue(limit: number): Promise<AttemptRow[]>;
     attemptsAck(ids: string[]): Promise<number>;
@@ -89,6 +90,7 @@ function classify(e: unknown): never {
 export function toSubmissionRow(a: AttemptRow, courseId: string) {
   return {
     id: a.attemptId,
+    user_id: a.userId,
     pack_id: a.packId,
     course_id: courseId,
     question_id: a.questionId,
@@ -112,6 +114,7 @@ export function toSubmissionRow(a: AttemptRow, courseId: string) {
 export function toAssessmentAttempt(a: AttemptRow) {
   return {
     attemptId: a.attemptId,
+    userId: a.userId,
     packId: a.packId,
     questionId: a.questionId,
     assessmentId: a.assessmentId,
@@ -144,6 +147,8 @@ export class OfflineSync {
   private failures = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private interval: ReturnType<typeof setInterval> | null = null;
+  private generation = 0;
+  private abortController: AbortController | null = null;
   private listeners = new Set<(s: SyncStatus) => void>();
   status: SyncStatus = {
     state: 'idle',
@@ -168,13 +173,39 @@ export class OfflineSync {
     for (const fn of this.listeners) fn(this.status);
   }
 
+  /** Cancels any in-flight sync and clears pending retry timers (e.g. on user sign-out/switch). */
+  cancel(): void {
+    this.generation += 1;
+    this.abortController?.abort();
+    this.abortController = null;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (this.interval) clearInterval(this.interval);
+    this.interval = null;
+    this.failures = 0;
+    this.running = null;
+    this.set({ state: 'idle', lastError: null, pendingSubmissions: 0, pendingBatches: 0, parked: [], updatesAvailable: [] });
+  }
+
   /** Runs one sync now (or joins the one in progress). */
   syncNow(): Promise<SyncStatus> {
     if (this.running) return this.running;
-    this.running = this.run().finally(() => {
-      this.running = null;
+    const gen = this.generation;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    this.running = this.run(gen, signal).finally(() => {
+      if (this.generation === gen) {
+        this.running = null;
+        this.abortController = null;
+      }
     });
     return this.running;
+  }
+
+  private ensureActive(gen: number, signal: AbortSignal) {
+    if (gen !== this.generation || signal.aborted) {
+      throw new SyncAuthError('SYNC_CANCELLED');
+    }
   }
 
   start(intervalMs = 5 * 60_000): () => void {
@@ -210,7 +241,7 @@ export class OfflineSync {
     });
   }
 
-  private async run(): Promise<SyncStatus> {
+  private async run(gen: number, signal: AbortSignal): Promise<SyncStatus> {
     if (!this.deps.isOnline()) {
       this.set({ state: 'offline' });
       await this.refreshCounts().catch(() => undefined);
@@ -219,21 +250,35 @@ export class OfflineSync {
     this.set({ state: 'syncing', lastError: null });
     try {
       const { data } = await this.deps.sb.auth.getSession();
+      this.ensureActive(gen, signal);
       if (!data.session) throw new SyncAuthError('NOT_SIGNED_IN');
+      const expected = this.deps.expectedUserId?.();
+      if (expected && data.session.user?.id && data.session.user.id !== expected) {
+        throw new SyncAuthError('USER_MISMATCH');
+      }
       await this.registerDevice();
-      await this.pushAttempts();
-      await this.pushActivity();
-      await this.pull();
+      this.ensureActive(gen, signal);
+      await this.pushAttempts(gen, signal);
+      this.ensureActive(gen, signal);
+      await this.pushActivity(gen, signal);
+      this.ensureActive(gen, signal);
+      await this.pull(gen, signal);
+      this.ensureActive(gen, signal);
       this.failures = 0;
       this.set({ state: 'idle', lastSuccessAt: new Date().toISOString() });
     } catch (e) {
+      if (gen !== this.generation || signal.aborted) {
+        return this.status;
+      }
       if (e instanceof SyncAuthError) this.set({ state: 'paused-auth', lastError: 'Sign in to sync' });
       else {
         this.set({ state: 'backoff', lastError: e instanceof Error ? e.message : String(e) });
         this.scheduleBackoff();
       }
     }
-    await this.refreshCounts().catch(() => undefined);
+    if (gen === this.generation && !signal.aborted) {
+      await this.refreshCounts().catch(() => undefined);
+    }
     return this.status;
   }
 
@@ -254,23 +299,28 @@ export class OfflineSync {
     }
   }
 
-  private async pushAttempts() {
+  private async pushAttempts(gen: number, signal: AbortSignal) {
     const packs = new Map((await this.deps.packs.list()).map((p) => [p.packId, p]));
     for (let round = 0; round < 20; round++) {
+      this.ensureActive(gen, signal);
       const due = await this.deps.store.attemptsDue(50);
       if (!due.length) return;
       const practice = due.filter((a) => !a.assessmentId);
       const assessment = due.filter((a) => a.assessmentId);
-      if (practice.length) await this.pushPractice(practice, packs);
-      for (let i = 0; i < assessment.length; i += 20) await this.pushAssessment(assessment.slice(i, i + 20));
+      if (practice.length) await this.pushPractice(practice, packs, gen, signal);
+      for (let i = 0; i < assessment.length; i += 20) {
+        this.ensureActive(gen, signal);
+        await this.pushAssessment(assessment.slice(i, i + 20), gen, signal);
+      }
     }
   }
 
-  private async pushPractice(rows: AttemptRow[], packs: Map<string, PackInfo>) {
+  private async pushPractice(rows: AttemptRow[], packs: Map<string, PackInfo>, gen: number, signal: AbortSignal) {
     const courseOf = (a: AttemptRow) => packs.get(a.packId)?.courseId ?? a.packId.split('@')[0]!;
     const table = this.deps.sb.from('submissions');
     const opts = { onConflict: 'id', ignoreDuplicates: true };
     const res = await table.upsert(rows.map((a) => toSubmissionRow(a, courseOf(a))), opts);
+    this.ensureActive(gen, signal);
     if (!res.error) {
       await this.deps.store.attemptsAck(rows.map((a) => a.attemptId));
       return;
@@ -279,7 +329,9 @@ export class OfflineSync {
     if (res.status < 400 || res.status >= 500) throw new TransientError(res.error.message);
     // A 4xx for the batch: find and park the bad rows one by one so they never block the rest.
     for (const a of rows) {
+      this.ensureActive(gen, signal);
       const one = await table.upsert([toSubmissionRow(a, courseOf(a))], opts);
+      this.ensureActive(gen, signal);
       if (!one.error) await this.deps.store.attemptsAck([a.attemptId]);
       else if (one.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');
       else if (one.status >= 400 && one.status < 500) await this.deps.store.attemptsPark(a.attemptId, one.error.code ?? `HTTP_${one.status}`);
@@ -287,12 +339,14 @@ export class OfflineSync {
     }
   }
 
-  private async pushAssessment(rows: AttemptRow[]) {
+  private async pushAssessment(rows: AttemptRow[], gen: number, signal: AbortSignal) {
     type Res = { accepted: string[]; duplicates: string[]; rejected: Array<{ id: string; error: string }> };
     let res: Res;
     try {
       res = await this.deps.broker<Res>('submit-assessment-attempts', { attempts: rows.map(toAssessmentAttempt) });
+      this.ensureActive(gen, signal);
     } catch (e) {
+      if (e instanceof SyncAuthError) throw e;
       const s = statusOf(e);
       if (s >= 400 && s < 500 && s !== 401 && s !== 408 && s !== 429) {
         for (const a of rows) await this.deps.store.attemptsPark(a.attemptId, codeOf(e));
@@ -305,14 +359,17 @@ export class OfflineSync {
     for (const r of res.rejected) await this.deps.store.attemptsPark(r.id, r.error);
   }
 
-  private async pushActivity() {
+  private async pushActivity(gen: number, signal: AbortSignal) {
     for (let i = 0; i < MAX_BATCHES_PER_RUN; i++) {
+      this.ensureActive(gen, signal);
       const batch = await this.deps.store.activitySealBatch(BATCH_EVENTS);
       if (!batch) return;
       let target: { uploadUrl: string };
       try {
         target = await this.deps.broker('activity-upload-url', { batchId: batch.batchId, sizeBytes: batch.sizeBytes, sha256: batch.sha256 });
+        this.ensureActive(gen, signal);
       } catch (e) {
+        if (e instanceof SyncAuthError) throw e;
         classify(e);
       }
       let put: Response;
@@ -321,8 +378,11 @@ export class OfflineSync {
           method: 'PUT',
           headers: { 'Content-Type': 'application/gzip' },
           body: base64ToBytes(batch.gzBase64) as unknown as BodyInit,
+          signal,
         });
+        this.ensureActive(gen, signal);
       } catch (e) {
+        if (e instanceof SyncAuthError || signal.aborted) throw new SyncAuthError('SYNC_CANCELLED');
         throw new TransientError(`NETWORK: ${e instanceof Error ? e.message : String(e)}`);
       }
       if (!put.ok) throw new TransientError(`UPLOAD_FAILED: HTTP ${put.status}`);
@@ -330,11 +390,13 @@ export class OfflineSync {
     }
   }
 
-  private async pull() {
+  private async pull(gen: number, signal: AbortSignal) {
     // Pack updates: small ones install automatically, large ones are offered to the student.
     const catalog = await this.deps.packs.catalog();
+    this.ensureActive(gen, signal);
     const large: CatalogEntry[] = [];
     for (const c of catalog.filter((x) => x.state === 'UPDATE_AVAILABLE')) {
+      this.ensureActive(gen, signal);
       if (c.size <= AUTO_INSTALL_MAX_BYTES) await this.deps.packs.install(c.packId);
       else large.push(c);
     }
@@ -344,6 +406,7 @@ export class OfflineSync {
       .from('feedback')
       .select('submission_id,body,score_override,created_at,submissions!inner(question_id,pack_id)')
       .eq('released', true);
+    this.ensureActive(gen, signal);
     if (fb.error) {
       if (fb.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');
       throw new TransientError(fb.error.message);

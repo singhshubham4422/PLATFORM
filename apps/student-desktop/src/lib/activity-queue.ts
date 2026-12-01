@@ -27,6 +27,11 @@ const FLUSH_MS = 2000;
 const FLUSH_COUNT = 50;
 
 export function setActivityIdentity(next: ActivityIdentity | null): void {
+  if (identity?.userId !== next?.userId) {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    buffer = [];
+  }
   identity = next;
 }
 

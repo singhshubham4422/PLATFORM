@@ -11,8 +11,8 @@ use std::sync::Mutex;
 
 pub const DEVICE_KEY: &str = "platform/device-key";
 
-pub fn assessment_key_name(assessment_id: &str) -> String {
-    format!("platform/assessment/{assessment_id}")
+pub fn assessment_key_name(user_id: &str, assessment_id: &str) -> String {
+    format!("platform/assessment/{user_id}/{assessment_id}")
 }
 
 pub trait SecretStore: Send + Sync {

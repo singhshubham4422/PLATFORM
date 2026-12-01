@@ -4,6 +4,7 @@ import type { TestResult } from './runner';
 
 export interface AttemptRow {
   attemptId: string;
+  userId: string;
   packId: string;
   questionId: string;
   assessmentId: string | null;
@@ -48,6 +49,8 @@ const desktop = () => {
   if (!isTauri()) throw new Error('DESKTOP_ONLY');
 };
 
+export const setActiveUser = (userId: string | null) =>
+  isTauri() ? invoke<void>('set_active_user', { userId }) : Promise.resolve();
 export const attemptsList = (packId?: string, questionId?: string) => (desktop(), invoke<AttemptRow[]>('attempts_list', { packId: packId ?? null, questionId: questionId ?? null }));
 export const attemptsDue = (limit: number) => (desktop(), invoke<AttemptRow[]>('attempts_due', { limit }));
 export const attemptsAck = (attemptIds: string[]) => (desktop(), invoke<number>('attempts_ack', { attemptIds }));

@@ -4,6 +4,7 @@ import type { AttemptRow } from './offline-store';
 
 const attempt = (id: string, extra: Partial<AttemptRow> = {}): AttemptRow => ({
   attemptId: id,
+  userId: 'user-a',
   packId: 'c0000000-0000-4000-8000-000000000001@2',
   questionId: 'q1',
   assessmentId: null,
@@ -173,11 +174,34 @@ describe('offline sync engine', () => {
     expect(calls).toEqual([]);
   });
 
-  it('maps attempts to the frozen C9 submissions columns', () => {
-    const row = toSubmissionRow(attempt('a1'), 'c0000000-0000-4000-8000-000000000001');
+  it('maps attempts to the C9 submissions columns with owner user_id', () => {
+    const row = toSubmissionRow(attempt('a1', { userId: 'user-a' }), 'c0000000-0000-4000-8000-000000000001');
     expect(Object.keys(row).sort()).toEqual(
-      ['assessment_id', 'course_id', 'device_id', 'finished_at', 'id', 'language', 'monotonic_seq', 'pack_id', 'passed', 'question_id', 'results_json', 'signature', 'source', 'source_sha256', 'started_at', 'total', 'total_time_ms', 'verdict'].sort(),
+      ['assessment_id', 'course_id', 'device_id', 'finished_at', 'id', 'language', 'monotonic_seq', 'pack_id', 'passed', 'question_id', 'results_json', 'signature', 'source', 'source_sha256', 'started_at', 'total', 'total_time_ms', 'user_id', 'verdict'].sort(),
     );
-    expect(row).not.toHaveProperty('user_id');
+    expect(row.user_id).toBe('user-a');
+  });
+
+  it('aborts in-flight sync when cancelled on user change without acking', async () => {
+    const { deps, calls } = setup({ due: [attempt('a1')] });
+    let resolveUpload!: (r: Response) => void;
+    deps.fetchImpl = vi.fn(() => new Promise<Response>((r) => { resolveUpload = r; })) as unknown as typeof fetch;
+    const engine = new OfflineSync(deps);
+    const p = engine.syncNow();
+    await new Promise((r) => setTimeout(r, 10));
+    engine.cancel();
+    resolveUpload(new Response(null, { status: 200 }));
+    await p;
+    expect(calls).not.toContain('ackBatch:b1');
+    expect(calls).not.toContain('select:feedback');
+  });
+
+  it('pauses sync when session user does not match expectedUserId', async () => {
+    const { deps, calls } = setup({ due: [attempt('a1')] });
+    deps.expectedUserId = () => 'user-b';
+    deps.sb.auth.getSession = async () => ({ data: { session: { access_token: 't', user: { id: 'user-a' } } } });
+    const s = await new OfflineSync(deps).syncNow();
+    expect(s.state).toBe('paused-auth');
+    expect(calls).toEqual([]);
   });
 });

@@ -118,6 +118,7 @@ fn start_cursor(assessment_id: &str) -> String {
 pub fn store_key(
     conn: &Connection,
     secrets: &dyn SecretStore,
+    user_id: &str,
     assessment_id: &str,
     key_id: &str,
     key_b64: &str,
@@ -134,31 +135,43 @@ pub fn store_key(
         key_b64: key_b64.into(),
     })
     .map_err(|e| format!("IO: {e}"))?;
-    secrets.set(&assessment_key_name(assessment_id), &value)?;
-    if store::get_cursor(conn, &start_cursor(assessment_id))
+    secrets.set(&assessment_key_name(user_id, assessment_id), &value)?;
+    if store::get_cursor(conn, user_id, &start_cursor(assessment_id))
         .map_err(|e| format!("IO: {e}"))?
         .is_none()
     {
-        store::set_cursor(conn, &start_cursor(assessment_id), &now.to_string())
-            .map_err(|e| format!("IO: {e}"))?;
+        store::set_cursor(
+            conn,
+            user_id,
+            &start_cursor(assessment_id),
+            &now.to_string(),
+        )
+        .map_err(|e| format!("IO: {e}"))?;
     }
     Ok(())
 }
 
-fn started_at(conn: &Connection, assessment_id: &str) -> Result<Option<i64>, String> {
-    Ok(store::get_cursor(conn, &start_cursor(assessment_id))
-        .map_err(|e| format!("IO: {e}"))?
-        .and_then(|v| v.parse().ok()))
+fn started_at(
+    conn: &Connection,
+    user_id: &str,
+    assessment_id: &str,
+) -> Result<Option<i64>, String> {
+    Ok(
+        store::get_cursor(conn, user_id, &start_cursor(assessment_id))
+            .map_err(|e| format!("IO: {e}"))?
+            .and_then(|v| v.parse().ok()),
+    )
 }
 
 fn load_key(
     secrets: &dyn SecretStore,
+    user_id: &str,
     assessment_id: &str,
     info: &AssessmentInfo,
 ) -> Result<[u8; 32], String> {
     let locked = || "ASSESSMENT_LOCKED: start the assessment while online".to_string();
     let stored: StoredKey = secrets
-        .get(&assessment_key_name(assessment_id))
+        .get(&assessment_key_name(user_id, assessment_id))
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_str(&v).ok())
@@ -175,11 +188,12 @@ fn load_key(
 pub fn status(
     conn: &Connection,
     secrets: &dyn SecretStore,
+    user_id: &str,
     assessment_id: &str,
     info: &AssessmentInfo,
 ) -> Result<AssessmentStatus, String> {
-    let has_key = load_key(secrets, assessment_id, info).is_ok();
-    let started = started_at(conn, assessment_id)?;
+    let has_key = load_key(secrets, user_id, assessment_id, info).is_ok();
+    let started = started_at(conn, user_id, assessment_id)?;
     Ok(AssessmentStatus {
         has_key,
         started_at_ms: started,
@@ -191,15 +205,16 @@ pub fn status(
 pub fn check_can_run(
     conn: &Connection,
     secrets: &dyn SecretStore,
+    user_id: &str,
     assessment_id: &str,
     info: &AssessmentInfo,
     now: i64,
 ) -> Result<(), String> {
-    load_key(secrets, assessment_id, info)?;
+    load_key(secrets, user_id, assessment_id, info)?;
     if now > info.closes_at_ms + info.grace_minutes * 60_000 {
         return Err("ASSESSMENT_CLOSED: the assessment window has ended".into());
     }
-    if let Some(start) = started_at(conn, assessment_id)?
+    if let Some(start) = started_at(conn, user_id, assessment_id)?
         && now > start + info.duration_minutes * 60_000 + info.grace_minutes * 60_000
     {
         return Err("ASSESSMENT_CLOSED: your time for this assessment is up".into());
@@ -209,11 +224,12 @@ pub fn check_can_run(
 
 pub fn check_attempts(
     conn: &Connection,
+    user_id: &str,
     assessment_id: &str,
     question_id: &str,
     info: &AssessmentInfo,
 ) -> Result<(), String> {
-    let used = attempts::count_submits(conn, assessment_id, question_id)
+    let used = attempts::count_submits(conn, user_id, assessment_id, question_id)
         .map_err(|e| format!("IO: {e}"))?;
     if used >= info.attempts_allowed {
         return Err(format!(
@@ -228,10 +244,11 @@ pub fn check_attempts(
 pub fn hidden_tests(
     enc_file: &[u8],
     secrets: &dyn SecretStore,
+    user_id: &str,
     assessment_id: &str,
     info: &AssessmentInfo,
 ) -> Result<Vec<TestCase>, String> {
-    let key = load_key(secrets, assessment_id, info)?;
+    let key = load_key(secrets, user_id, assessment_id, info)?;
     let enc: serde_json::Value =
         serde_json::from_slice(enc_file).map_err(|_| "INVALID_MANIFEST: hidden".to_string())?;
     let locked = || "ASSESSMENT_LOCKED: DECRYPT_FAILED".to_string();
@@ -323,23 +340,30 @@ mod tests {
         );
         let now = info.opens_at_ms + 1000;
         assert!(
-            check_can_run(&c, &s, "a1", &info, now)
+            check_can_run(&c, &s, "u1", "a1", &info, now)
                 .unwrap_err()
                 .starts_with("ASSESSMENT_LOCKED")
         );
         assert!(
-            hidden_tests(&enc, &s, "a1", &info)
+            hidden_tests(&enc, &s, "u1", "a1", &info)
                 .unwrap_err()
                 .starts_with("ASSESSMENT_LOCKED")
         );
-        store_key(&c, &s, "a1", "k1", &B64.encode(key), now).unwrap();
-        check_can_run(&c, &s, "a1", &info, now).unwrap();
-        let tests = hidden_tests(&enc, &s, "a1", &info).unwrap();
+        store_key(&c, &s, "u1", "a1", "k1", &B64.encode(key), now).unwrap();
+        check_can_run(&c, &s, "u1", "a1", &info, now).unwrap();
+        // User B must not inherit User A's assessment key or start time.
+        assert!(
+            check_can_run(&c, &s, "u2", "a1", &info, now)
+                .unwrap_err()
+                .starts_with("ASSESSMENT_LOCKED")
+        );
+        let tests = hidden_tests(&enc, &s, "u1", "a1", &info).unwrap();
         assert_eq!(tests.len(), 1);
         assert!(tests[0].hidden);
         assert_eq!(tests[0].expected_output.as_deref(), Some("MARKER-OUT"));
-        let st = status(&c, &s, "a1", &info).unwrap();
+        let st = status(&c, &s, "u1", "a1", &info).unwrap();
         assert!(st.has_key && st.started_at_ms.is_some());
+        assert!(!status(&c, &s, "u2", "a1", &info).unwrap().has_key);
     }
 
     #[test]
@@ -348,18 +372,27 @@ mod tests {
         let s = MemorySecrets::default();
         let info = info_fixture();
         let enc = encrypt(&[7u8; 32], r#"{"tests":[]}"#);
-        store_key(&c, &s, "a1", "k1", &B64.encode([9u8; 32]), 0).unwrap();
+        store_key(&c, &s, "u1", "a1", "k1", &B64.encode([9u8; 32]), 0).unwrap();
         assert_eq!(
-            hidden_tests(&enc, &s, "a1", &info).unwrap_err(),
+            hidden_tests(&enc, &s, "u1", "a1", &info).unwrap_err(),
             "ASSESSMENT_LOCKED: DECRYPT_FAILED"
         );
-        store_key(&c, &s, "a1", "other-key-id", &B64.encode([7u8; 32]), 0).unwrap();
+        store_key(
+            &c,
+            &s,
+            "u1",
+            "a1",
+            "other-key-id",
+            &B64.encode([7u8; 32]),
+            0,
+        )
+        .unwrap();
         assert!(
-            hidden_tests(&enc, &s, "a1", &info)
+            hidden_tests(&enc, &s, "u1", "a1", &info)
                 .unwrap_err()
                 .starts_with("ASSESSMENT_LOCKED")
         );
-        assert!(store_key(&c, &s, "a1", "k1", "c2hvcnQ=", 0).is_err());
+        assert!(store_key(&c, &s, "u1", "a1", "k1", "c2hvcnQ=", 0).is_err());
     }
 
     #[test]
@@ -368,11 +401,11 @@ mod tests {
         let s = MemorySecrets::default();
         let info = info_fixture();
         let start = info.opens_at_ms + 5 * 60_000;
-        store_key(&c, &s, "a1", "k1", &B64.encode([1u8; 32]), start).unwrap();
+        store_key(&c, &s, "u1", "a1", "k1", &B64.encode([1u8; 32]), start).unwrap();
         // Duration 60 min + 10 min grace from the local start.
-        assert!(check_can_run(&c, &s, "a1", &info, start + 69 * 60_000).is_ok());
+        assert!(check_can_run(&c, &s, "u1", "a1", &info, start + 69 * 60_000).is_ok());
         assert!(
-            check_can_run(&c, &s, "a1", &info, start + 71 * 60_000)
+            check_can_run(&c, &s, "u1", "a1", &info, start + 71 * 60_000)
                 .unwrap_err()
                 .contains("time for this assessment is up")
         );
@@ -380,7 +413,7 @@ mod tests {
         let mut long = info.clone();
         long.duration_minutes = 600;
         assert!(
-            check_can_run(&c, &s, "a1", &long, info.closes_at_ms + 11 * 60_000)
+            check_can_run(&c, &s, "u1", "a1", &long, info.closes_at_ms + 11 * 60_000)
                 .unwrap_err()
                 .contains("window has ended")
         );
@@ -388,13 +421,14 @@ mod tests {
         store_key(
             &c,
             &s,
+            "u1",
             "a1",
             "k1",
             &B64.encode([1u8; 32]),
             start + 30 * 60_000,
         )
         .unwrap();
-        let st = status(&c, &s, "a1", &info).unwrap();
+        let st = status(&c, &s, "u1", "a1", &info).unwrap();
         assert_eq!(st.started_at_ms, Some(start));
         assert_eq!(st.ends_at_ms, Some(start + 60 * 60_000));
     }
@@ -404,7 +438,7 @@ mod tests {
         let mut c = db();
         let s = MemorySecrets::default();
         let info = info_fixture();
-        assert!(check_attempts(&c, "a1", "q1", &info).is_ok());
+        assert!(check_attempts(&c, "u1", "a1", "q1", &info).is_ok());
 
         let result = crate::runner::RunResult {
             attempt_id: "att-1".into(),
@@ -419,6 +453,7 @@ mod tests {
             finished_at: "2026-11-25T10:00:01.000Z".into(),
         };
         let ctx = attempts::AttemptContext {
+            user_id: "u1",
             pack_id: "a1@1",
             question_id: "q1",
             assessment_id: Some("a1"),
@@ -426,12 +461,15 @@ mod tests {
             source: "print(1)",
         };
         attempts::record(&mut c, &s, &ctx, &result).unwrap();
-        assert!(check_attempts(&c, "a1", "q1", &info).is_ok());
+        assert!(check_attempts(&c, "u1", "a1", "q1", &info).is_ok());
+        assert!(check_attempts(&c, "u2", "a1", "q1", &info).is_ok());
 
         let mut result2 = result.clone();
         result2.attempt_id = "att-2".into();
         attempts::record(&mut c, &s, &ctx, &result2).unwrap();
-        let err = check_attempts(&c, "a1", "q1", &info).unwrap_err();
+        let err = check_attempts(&c, "u1", "a1", "q1", &info).unwrap_err();
         assert!(err.starts_with("ATTEMPTS_EXCEEDED: 2 of 2"), "got {err}");
+        // User B still has 0 attempts used.
+        assert!(check_attempts(&c, "u2", "a1", "q1", &info).is_ok());
     }
 }

@@ -14,6 +14,41 @@ use tauri::{Manager, State};
 
 type CmdResult<T> = Result<T, String>;
 
+pub struct ActiveUser(pub Mutex<Option<String>>);
+
+fn require_active_user(active: &State<ActiveUser>) -> CmdResult<String> {
+    let guard = active
+        .0
+        .lock()
+        .map_err(|_| "AUTH_REQUIRED: active user lock poisoned".to_string())?;
+    guard
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "AUTH_REQUIRED: No active user session".to_string())
+}
+
+#[tauri::command]
+fn set_active_user(user_id: Option<String>, active: State<ActiveUser>) -> CmdResult<()> {
+    let normalized = match user_id {
+        Some(id) => {
+            let t = id.trim().to_owned();
+            if t.is_empty() {
+                return Err("INVALID_USER_ID: user_id cannot be empty".into());
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    let mut guard = active
+        .0
+        .lock()
+        .map_err(|_| "AUTH_REQUIRED: active user lock poisoned".to_string())?;
+    *guard = normalized;
+    Ok(())
+}
+
 fn with_conn<T>(
     state: &State<Store>,
     f: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
@@ -28,14 +63,17 @@ fn with_conn<T>(
 #[tauri::command]
 fn store_save_draft(
     state: State<Store>,
+    active: State<ActiveUser>,
     question_id: String,
     assignment_id: Option<String>,
     language: String,
     content: String,
 ) -> CmdResult<store::Draft> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
         store::save_draft(
             c,
+            &uid,
             &question_id,
             assignment_id.as_deref(),
             &language,
@@ -46,29 +84,38 @@ fn store_save_draft(
 #[tauri::command]
 fn store_get_draft(
     state: State<Store>,
+    active: State<ActiveUser>,
     question_id: String,
     assignment_id: Option<String>,
     language: String,
 ) -> CmdResult<Option<store::Draft>> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
-        store::get_draft(c, &question_id, assignment_id.as_deref(), &language)
+        store::get_draft(c, &uid, &question_id, assignment_id.as_deref(), &language)
     })
 }
 #[tauri::command]
-fn store_list_drafts(state: State<Store>) -> CmdResult<Vec<store::Draft>> {
-    with_conn(&state, |c| store::list_drafts(c))
+fn store_list_drafts(
+    state: State<Store>,
+    active: State<ActiveUser>,
+) -> CmdResult<Vec<store::Draft>> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::list_drafts(c, &uid))
 }
 #[tauri::command]
 fn store_mark_draft_synced(
     state: State<Store>,
+    active: State<ActiveUser>,
     question_id: String,
     assignment_id: Option<String>,
     language: String,
     revision: i64,
 ) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
         store::mark_draft_synced(
             c,
+            &uid,
             &question_id,
             assignment_id.as_deref(),
             &language,
@@ -79,14 +126,17 @@ fn store_mark_draft_synced(
 #[tauri::command]
 fn store_enqueue(
     state: State<Store>,
+    active: State<ActiveUser>,
     operation_id: String,
     operation_type: String,
     entity_id: Option<String>,
     payload_json: String,
 ) -> CmdResult<bool> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
         store::enqueue(
             c,
+            &uid,
             &operation_id,
             &operation_type,
             entity_id.as_deref(),
@@ -97,16 +147,23 @@ fn store_enqueue(
 #[tauri::command]
 fn store_due(
     state: State<Store>,
+    active: State<ActiveUser>,
     operation_type: String,
     limit: i64,
 ) -> CmdResult<Vec<store::OutboxItem>> {
-    with_conn(&state, |c| store::due(c, &operation_type, limit))
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::due(c, &uid, &operation_type, limit))
 }
 #[tauri::command]
-fn store_ack(state: State<Store>, operation_ids: Vec<String>) -> CmdResult<usize> {
+fn store_ack(
+    state: State<Store>,
+    active: State<ActiveUser>,
+    operation_ids: Vec<String>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
         let tx = c.transaction()?;
-        let n = store::ack(&tx, &operation_ids)?;
+        let n = store::ack(&tx, &uid, &operation_ids)?;
         tx.commit()?;
         Ok(n)
     })
@@ -114,34 +171,44 @@ fn store_ack(state: State<Store>, operation_ids: Vec<String>) -> CmdResult<usize
 #[tauri::command]
 fn store_fail(
     state: State<Store>,
+    active: State<ActiveUser>,
     operation_id: String,
     error_code: String,
     permanent: bool,
     jitter_pct: i64,
 ) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
-        store::fail(c, &operation_id, &error_code, permanent, jitter_pct)
+        store::fail(c, &uid, &operation_id, &error_code, permanent, jitter_pct)
     })
 }
 #[tauri::command]
-fn store_counts(state: State<Store>) -> CmdResult<store::Counts> {
-    with_conn(&state, |c| store::counts(c))
+fn store_counts(state: State<Store>, active: State<ActiveUser>) -> CmdResult<store::Counts> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::counts(c, &uid))
 }
 #[tauri::command]
-fn store_list_failed(state: State<Store>) -> CmdResult<Vec<(String, String, String)>> {
-    with_conn(&state, |c| store::list_failed(c))
+fn store_list_failed(
+    state: State<Store>,
+    active: State<ActiveUser>,
+) -> CmdResult<Vec<(String, String, String)>> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::list_failed(c, &uid))
 }
 #[tauri::command]
 fn store_save_note(
     state: State<Store>,
+    active: State<ActiveUser>,
     note_id: String,
     course_id: Option<String>,
     resource_id: Option<String>,
     body: String,
 ) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
         store::save_note(
             c,
+            &uid,
             &note_id,
             course_id.as_deref(),
             resource_id.as_deref(),
@@ -152,43 +219,66 @@ fn store_save_note(
 #[tauri::command]
 fn store_list_notes(
     state: State<Store>,
+    active: State<ActiveUser>,
     course_id: Option<String>,
 ) -> CmdResult<Vec<store::NoteRow>> {
-    with_conn(&state, |c| store::list_notes(c, course_id.as_deref()))
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::list_notes(c, &uid, course_id.as_deref()))
 }
 #[tauri::command]
 fn store_put_course(
     state: State<Store>,
+    active: State<ActiveUser>,
     course_id: String,
     version: i64,
     manifest_json: String,
 ) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
     with_conn(&state, |c| {
-        store::put_course(c, &course_id, version, &manifest_json)
+        store::put_course(c, &uid, &course_id, version, &manifest_json)
     })
 }
 #[tauri::command]
-fn store_list_courses(state: State<Store>) -> CmdResult<Vec<String>> {
-    with_conn(&state, |c| store::list_courses(c))
+fn store_list_courses(state: State<Store>, active: State<ActiveUser>) -> CmdResult<Vec<String>> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::list_courses(c, &uid))
 }
 #[tauri::command]
-fn store_delete_course(state: State<Store>, course_id: String) -> CmdResult<usize> {
-    with_conn(&state, |c| store::delete_course(c, &course_id))
+fn store_delete_course(
+    state: State<Store>,
+    active: State<ActiveUser>,
+    course_id: String,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::delete_course(c, &uid, &course_id))
 }
 #[tauri::command]
-fn store_set_cursor(state: State<Store>, stream: String, value: String) -> CmdResult<()> {
-    with_conn(&state, |c| store::set_cursor(c, &stream, &value))
+fn store_set_cursor(
+    state: State<Store>,
+    active: State<ActiveUser>,
+    stream: String,
+    value: String,
+) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::set_cursor(c, &uid, &stream, &value))
 }
 #[tauri::command]
-fn store_get_cursor(state: State<Store>, stream: String) -> CmdResult<Option<String>> {
-    with_conn(&state, |c| store::get_cursor(c, &stream))
+fn store_get_cursor(
+    state: State<Store>,
+    active: State<ActiveUser>,
+    stream: String,
+) -> CmdResult<Option<String>> {
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::get_cursor(c, &uid, &stream))
 }
 #[tauri::command]
 fn store_import_legacy(
     state: State<Store>,
+    active: State<ActiveUser>,
     export: store::LegacyExport,
 ) -> CmdResult<(usize, usize)> {
-    with_conn(&state, |c| store::import_legacy(c, &export))
+    let uid = require_active_user(&active)?;
+    with_conn(&state, |c| store::import_legacy(c, &uid, &export))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -200,6 +290,7 @@ pub fn run() {
             let conn = store::open(&dir.join("platform.db"))
                 .map_err(|e| format!("cannot open local database: {e}"))?;
             app.manage(Store(Mutex::new(conn)));
+            app.manage(ActiveUser(Mutex::new(None)));
             let bundled = app
                 .path()
                 .resource_dir()
@@ -223,6 +314,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            set_active_user,
             store_auth_session,
             load_auth_session,
             delete_auth_session,
@@ -411,15 +503,18 @@ fn run_question(
     source: String,
     mode: String,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
     pack_manager: State<'_, packs::PackManager>,
     runtime_manager: State<'_, runtimes::RuntimeManager>,
     secrets: State<'_, secrets::Secrets>,
 ) -> CmdResult<runner::RunResult> {
+    let uid = require_active_user(&active)?;
     packs::run_question(
         &state,
         &pack_manager,
         &runtime_manager,
         secrets.0.as_ref(),
+        &uid,
         &pack_id,
         &question_id,
         &language,
@@ -444,51 +539,83 @@ fn attempts_list(
     pack_id: Option<String>,
     question_id: Option<String>,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
 ) -> CmdResult<Vec<attempts::AttemptRow>> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
-    attempts::list(&c, pack_id.as_deref(), question_id.as_deref()).map_err(|e| format!("IO: {e}"))
+    attempts::list(&c, &uid, pack_id.as_deref(), question_id.as_deref())
+        .map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
-fn attempts_due(limit: i64, state: State<'_, Store>) -> CmdResult<Vec<attempts::AttemptRow>> {
+fn attempts_due(
+    limit: i64,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<Vec<attempts::AttemptRow>> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
-    attempts::due(&c, limit).map_err(|e| format!("IO: {e}"))
+    attempts::due(&c, &uid, limit).map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
-fn attempts_ack(attempt_ids: Vec<String>, state: State<'_, Store>) -> CmdResult<usize> {
+fn attempts_ack(
+    attempt_ids: Vec<String>,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
     let mut c = lock_store(&state)?;
-    attempts::ack(&mut c, &attempt_ids).map_err(|e| format!("IO: {e}"))
+    attempts::ack(&mut c, &uid, &attempt_ids).map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
-fn attempts_park(attempt_id: String, error: String, state: State<'_, Store>) -> CmdResult<usize> {
+fn attempts_park(
+    attempt_id: String,
+    error: String,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
-    attempts::park(&c, &attempt_id, &error).map_err(|e| format!("IO: {e}"))
+    attempts::park(&c, &uid, &attempt_id, &error).map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
 fn activity_append(
     events: Vec<serde_json::Value>,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
     secrets: State<'_, secrets::Secrets>,
 ) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
     let mut c = lock_store(&state)?;
-    activity::append(&mut c, secrets.0.as_ref(), events)
+    activity::append(&mut c, secrets.0.as_ref(), &uid, events)
 }
 #[tauri::command]
 fn activity_seal_batch(
     max_events: Option<i64>,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
 ) -> CmdResult<Option<activity::SealedBatch>> {
+    let uid = require_active_user(&active)?;
     let mut c = lock_store(&state)?;
-    activity::seal_batch(&mut c, max_events.unwrap_or(2000))
+    activity::seal_batch(&mut c, &uid, max_events.unwrap_or(2000))
 }
 #[tauri::command]
-fn activity_ack_batch(batch_id: String, state: State<'_, Store>) -> CmdResult<()> {
+fn activity_ack_batch(
+    batch_id: String,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
     let mut c = lock_store(&state)?;
-    activity::ack_batch(&mut c, &batch_id)
+    activity::ack_batch(&mut c, &uid, &batch_id)
 }
 #[tauri::command]
-fn activity_counts(state: State<'_, Store>) -> CmdResult<activity::ActivityCounts> {
+fn activity_counts(
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<activity::ActivityCounts> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
-    activity::counts(&c).map_err(|e| format!("IO: {e}"))
+    activity::counts(&c, &uid).map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
 fn device_info(
@@ -505,12 +632,15 @@ fn assessment_store_key(
     key_id: String,
     key_b64: String,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
     secrets: State<'_, secrets::Secrets>,
 ) -> CmdResult<()> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
     assessment::store_key(
         &c,
         secrets.0.as_ref(),
+        &uid,
         &assessment_id,
         &key_id,
         &key_b64,
@@ -521,8 +651,10 @@ fn assessment_store_key(
 fn assessment_status(
     pack_id: String,
     state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
     secrets: State<'_, secrets::Secrets>,
 ) -> CmdResult<assessment::AssessmentStatus> {
+    let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
     let row = store::packs_get(&c, &pack_id)
         .map_err(|e| format!("IO: {e}"))?
@@ -531,7 +663,7 @@ fn assessment_status(
         serde_json::from_str(&row.manifest_json).map_err(|_| "INVALID_MANIFEST".to_string())?;
     let info = assessment::info(&manifest)?;
     let aid = row.assessment_id.ok_or("INVALID_MANIFEST: assessmentId")?;
-    assessment::status(&c, secrets.0.as_ref(), &aid, &info)
+    assessment::status(&c, secrets.0.as_ref(), &uid, &aid, &info)
 }
 
 #[cfg(target_os = "windows")]

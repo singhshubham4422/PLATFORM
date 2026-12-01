@@ -14,6 +14,8 @@ async function load(flag: string) {
   const sink = vi.fn(async () => 1);
   aq.setActivitySinkForTests(sink);
   aq.setActivityIdentity({ userId: 'u', organizationId: 'o' });
+  const localStore = await import('./local-store');
+  localStore.setBrowserStoreUser('u');
   const outbox = await import('./outbox');
   return { aq, sink, outbox };
 }
