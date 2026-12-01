@@ -14,6 +14,11 @@ name: Desktop installers
 
 on:
   workflow_dispatch:
+  pull_request:
+    # Path-filtered PR runs verify desktop packaging changes without running 4-OS builds on web-only PRs.
+    paths:
+      - "apps/student-desktop/**"
+      - ".github/workflows/desktop-installers.yml"
   push:
     tags:
       - "app-v*"
@@ -63,6 +68,8 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        # Never restore an untrusted target cache into tagged release builds.
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           path: |
             ~/.cargo/bin/
@@ -84,7 +91,12 @@ jobs:
       - name: Fetch bundled compilers
         run: pnpm --filter @platform/student-desktop runtimes:fetch
       - name: Compile and run Python, C, C++ and Java with the bundled compilers
-        run: cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$(cargo test --manifest-path apps/student-desktop/Cargo.toml --lib bundled_toolchains --no-run --message-format=json | node -e "const fs=require('fs');const lines=fs.readFileSync(0,'utf8').trim().split(/\r?\n/);for(const l of lines){try{const m=JSON.parse(l);if(m.reason==='compiler-artifact'&&m.target?.kind?.includes('lib')&&m.executable){console.log(m.executable);process.exit(0);}}catch{}}process.exit(1)")"
+          echo "BUNDLED_TEST_BIN=$BIN" >> "$GITHUB_ENV"
+          "$BIN" bundled_toolchains -- --ignored
       - name: Build installers
         working-directory: apps/student-desktop
         shell: bash
@@ -106,6 +118,7 @@ jobs:
           test -x "$RT/python/bin/python3"
           test -x "$RT/java/bin/java"
           test -x "$RT/java/bin/javac"
+          test -f "$RT/java/lib/server/classes.jsa"
           test -x "$RT/zig/zig"
           TMP="$(mktemp -d)"
           trap 'rm -rf "$TMP"' EXIT
@@ -155,67 +168,57 @@ jobs:
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
           echo 'Extracting RPM.'
-          trap - ERR
-          set +e
-          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm)
-          RPM_EXTRACT_STATUS=("${PIPESTATUS[@]}")
-          set -e
-          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
-          for EXTRACT_STATUS in "${RPM_EXTRACT_STATUS[@]}"; do
-            if [ "$EXTRACT_STATUS" -gt 1 ]; then
-              echo "RPM extraction failed with status $EXTRACT_STATUS" >&2
-              exit "$EXTRACT_STATUS"
-            fi
-          done
-          if [ "${RPM_EXTRACT_STATUS[0]}" -eq 1 ] || [ "${RPM_EXTRACT_STATUS[1]}" -eq 1 ]; then
-            echo 'RPM extraction tools reported warnings; required packaged runtimes are tested below.' >&2
-          fi
+          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm --quiet)
           APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
           RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
           for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
             TEST_HOME="$(mktemp -d "$TMP/runtime-home-XXXX")"
-            echo "Checking packaged runtimes under $RUNTIME_ROOT."
+            echo "Checking packaged runtimes under $RUNTIME_ROOT (HOME=$TEST_HOME)."
             test -x "$RUNTIME_ROOT/python/bin/python3"
             test -x "$RUNTIME_ROOT/java/bin/java"
             test -x "$RUNTIME_ROOT/java/bin/javac"
+            test -f "$RUNTIME_ROOT/java/lib/server/classes.jsa"
             test -x "$RUNTIME_ROOT/zig/zig"
-            expect_output py-ok "$RUNTIME_ROOT/python/bin/python3" "$TMP/main.py"
-            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c"
+            expect_output py-ok "$RUNTIME_ROOT/python/bin/python3" -I "$TMP/main.py"
+            env -i HOME="$TEST_HOME" PATH="" "$RUNTIME_ROOT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c"
             expect_output c-ok "$TMP/c_bin"
-            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp"
+            env -i HOME="$TEST_HOME" PATH="" "$RUNTIME_ROOT/zig/zig" c++ -std=c++17 -O2 -isystem "$RUNTIME_ROOT/zig/shim" -o "$TMP/cpp_bin" "$TMP/m.cpp"
             expect_output cpp-ok "$TMP/cpp_bin"
-            env -i HOME="$TMP/home" PATH="" "$RUNTIME_ROOT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
-            expect_output java-ok "$RUNTIME_ROOT/java/bin/java" -cp "$TMP" Main
+            env -i HOME="$TEST_HOME" PATH="" "$RUNTIME_ROOT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
+            expect_output java-ok "$RUNTIME_ROOT/java/bin/java" -Xshare:on -cp "$TMP" Main
           done
+          smoke_alive_20s() {
+            local label="$1"
+            shift
+            local log="$TMP/${label}.log"
+            xvfb-run -a "$@" >"$log" 2>&1 &
+            local pid=$!
+            sleep 20
+            if ! kill -0 "$pid" 2>/dev/null; then
+              wait "$pid" || true
+              echo "$label exited before 20s; logs:" >&2
+              cat "$log" >&2 || true
+              exit 1
+            fi
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
           APPIMAGE_BIN="$TMP/appimage/squashfs-root/AppRun"
           test -x "$APPIMAGE_BIN"
-          echo 'Smoke starting AppImage under xvfb.'
-          trap - ERR
-          set +e
-          timeout 20s xvfb-run -a "$APPIMAGE_BIN" >/dev/null 2>&1
-          APPIMAGE_STATUS=$?
-          set -e
-          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
-          if [ "$APPIMAGE_STATUS" -ne 0 ] && [ "$APPIMAGE_STATUS" -ne 124 ]; then exit "$APPIMAGE_STATUS"; fi
+          echo 'Smoke starting AppImage under xvfb (must stay alive 20s).'
+          smoke_alive_20s appimage "$APPIMAGE_BIN"
           DEB_PACKAGE="$(dpkg-deb -f apps/student-desktop/target/release/bundle/deb/*.deb Package)"
           DEB_BIN="$(dpkg -L "$DEB_PACKAGE" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')"
           test -n "$DEB_BIN"
-          echo 'Smoke starting installed deb under xvfb.'
-          trap - ERR
-          set +e
-          timeout 20s xvfb-run -a "$DEB_BIN" >/dev/null 2>&1
-          DEB_STATUS=$?
-          set -e
-          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
-          if [ "$DEB_STATUS" -ne 0 ] && [ "$DEB_STATUS" -ne 124 ]; then exit "$DEB_STATUS"; fi
+          echo 'Smoke starting installed deb under xvfb (must stay alive 20s).'
+          smoke_alive_20s deb "$DEB_BIN"
           echo 'Verifying installed deb binary has no RPATH/RUNPATH from LD_LIBRARY_PATH.'
           if readelf -d "$DEB_BIN" | grep -E 'RPATH|RUNPATH' | grep -q 'runtimes'; then
             echo "Unexpected runtime RPATH/RUNPATH in $DEB_BIN" >&2
             exit 1
           fi
-          echo 'Testing installed deb runtimes through the app sandboxed runner.'
-          if [ -d apps/student-desktop/target/debug/runtimes ]; then chmod -R u+w apps/student-desktop/target/debug/runtimes; fi
-          PLATFORM_TEST_RUNTIMES_DIR="$RT" cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
+          echo 'Testing installed deb runtimes through the pre-compiled sandboxed runner.'
+          PLATFORM_TEST_RUNTIMES_DIR="$RT" "$BUNDLED_TEST_BIN" bundled_toolchains -- --ignored
       - name: Verify installed Windows NSIS runtimes
         if: runner.os == 'Windows'
         shell: pwsh
@@ -231,56 +234,14 @@ jobs:
           )
           $rt = $candidates | Where-Object { Test-Path (Join-Path $_ 'manifest.json') } | Select-Object -First 1
           if (-not $rt) { throw "Installed Windows runtimes not found in $($candidates -join ', ')" }
-          Write-Host "Verified installed Windows runtimes at: $rt"
-          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lp-win-verify-" + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          if (-not (Test-Path (Join-Path $rt 'java\bin\server\classes.jsa'))) { throw "Missing Java CDS classes.jsa in $rt" }
+          Write-Host "Verified installed Windows runtimes + CDS archive at: $rt"
+          $env:PLATFORM_TEST_RUNTIMES_DIR = $rt
           try {
-            @'
-          print("py-ok")
-          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'main.py')
-            @'
-          #include <stdio.h>
-          int main(void) { puts("c-ok"); return 0; }
-          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'm.c')
-            @'
-          #include <iostream>
-          int main() { std::cout << "cpp-ok\n"; }
-          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'm.cpp')
-            @'
-          public class Main { public static void main(String[] args) { System.out.println("java-ok"); } }
-          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'Main.java')
-            $oldPath = $env:PATH
-            $env:PATH = ''
-            $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $tmp 'zig-global'
-            $env:ZIG_LOCAL_CACHE_DIR = Join-Path $tmp 'zig-local'
-            try {
-              $pyOut = (& (Join-Path $rt 'python\python.exe') -I (Join-Path $tmp 'main.py') | Out-String).Trim()
-              if ($pyOut -ne 'py-ok') { throw "Python mismatch: $pyOut" }
-              & (Join-Path $rt 'zig\zig.exe') cc -std=c11 -O2 -o (Join-Path $tmp 'c_bin.exe') (Join-Path $tmp 'm.c')
-              if ($LASTEXITCODE -ne 0) { throw "C compile failed" }
-              $cOut = (& (Join-Path $tmp 'c_bin.exe') | Out-String).Trim()
-              if ($cOut -ne 'c-ok') { throw "C mismatch: $cOut" }
-              & (Join-Path $rt 'zig\zig.exe') c++ -std=c++17 -O2 -o (Join-Path $tmp 'cpp_bin.exe') (Join-Path $tmp 'm.cpp')
-              if ($LASTEXITCODE -ne 0) { throw "C++ compile failed" }
-              $cppOut = (& (Join-Path $tmp 'cpp_bin.exe') | Out-String).Trim()
-              if ($cppOut -ne 'cpp-ok') { throw "C++ mismatch: $cppOut" }
-              & (Join-Path $rt 'java\bin\javac.exe') -d $tmp (Join-Path $tmp 'Main.java')
-              if ($LASTEXITCODE -ne 0) { throw "Java compile failed" }
-              $javaOut = (& (Join-Path $rt 'java\bin\java.exe') -cp $tmp Main | Out-String).Trim()
-              if ($javaOut -ne 'java-ok') { throw "Java mismatch: $javaOut" }
-            } finally {
-              $env:PATH = $oldPath
-              Remove-Item Env:ZIG_GLOBAL_CACHE_DIR, Env:ZIG_LOCAL_CACHE_DIR -ErrorAction SilentlyContinue
-            }
-            $env:PLATFORM_TEST_RUNTIMES_DIR = $rt
-            try {
-              cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
-              if ($LASTEXITCODE -ne 0) { throw "Sandboxed runner check on installed Windows runtimes failed" }
-            } finally {
-              Remove-Item Env:PLATFORM_TEST_RUNTIMES_DIR -ErrorAction SilentlyContinue
-            }
+            & $env:BUNDLED_TEST_BIN bundled_toolchains -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw "Sandboxed runner check on installed Windows runtimes failed" }
           } finally {
-            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            Remove-Item Env:PLATFORM_TEST_RUNTIMES_DIR -ErrorAction SilentlyContinue
           }
       - name: Verify mounted macOS DMG runtimes
         if: runner.os == 'macOS'
@@ -304,6 +265,7 @@ jobs:
           test -x "$RT/python/bin/python3"
           test -x "$RT/java/bin/java"
           test -x "$RT/java/bin/javac"
+          test -f "$RT/java/lib/server/classes.jsa"
           test -x "$RT/zig/zig"
           mkdir -p "$TMP/home"
           cat > "$TMP/main.py" <<'PY'

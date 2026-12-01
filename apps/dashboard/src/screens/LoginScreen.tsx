@@ -5,6 +5,9 @@ import { Field } from '../components/ui';
 
 const RESEND_COOLDOWN_SECONDS = 60;
 
+declare const __BUILD_COMMIT__: string | undefined;
+const BUILD_COMMIT = typeof __BUILD_COMMIT__ === 'string' ? __BUILD_COMMIT__ : 'dev';
+
 export function LoginScreen() {
   const { signIn, verify, message, error, sending, verifying, clearMessages } = useAuth();
   const { theme, toggle } = useTheme();
@@ -133,7 +136,7 @@ export function LoginScreen() {
         )}
 
         <div className="auth-footer">
-          <span>Static dashboard · access controlled by database policies</span>
+          <span>Static dashboard · build {BUILD_COMMIT}</span>
           <button type="button" className="btn btn-small" onClick={toggle}>
             {theme === 'dark' ? 'Light' : 'Dark'}
           </button>

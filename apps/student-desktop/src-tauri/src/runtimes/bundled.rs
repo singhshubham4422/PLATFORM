@@ -173,7 +173,28 @@ int main(void) { int a, b; if (scanf("%d %d", &a, &b) != 2) return 1; printf("%d
             (
                 "CPP",
                 r#"#include <bits/stdc++.h>
-int main() { int a, b; std::cin >> a >> b; std::vector<int> v{a, b}; std::cout << v[0] + v[1] << std::endl; }
+int main() {
+    std::uint64_t a = 0, b = 0;
+    std::cin >> a >> b;
+    std::atomic<std::uint64_t> sum{a};
+    std::mutex m;
+    std::condition_variable cv;
+    auto fut = std::async(std::launch::deferred, [&] {
+        std::lock_guard<std::mutex> lk(m);
+        sum += b;
+        cv.notify_one();
+    });
+    fut.get();
+    std::valarray<std::uint64_t> va{sum.load()};
+    std::string_view sv = "ok";
+    std::any any_val = sv;
+    std::regex re("ok");
+    auto tup = std::make_tuple(va[0], std::any_cast<std::string_view>(any_val));
+    auto t0 = std::chrono::steady_clock::now();
+    if (std::regex_match(std::string(std::get<1>(tup)), re) && t0.time_since_epoch().count() >= 0) {
+        std::cout << std::get<0>(tup) << std::endl;
+    }
+}
 "#,
             ),
             (

@@ -38,11 +38,14 @@ jobs:
       COOKIE_SECRET: ci-only-cookie-secret-change-before-any-deployment-000002
       CORS_ORIGIN: http://localhost:3000
       EMAIL_PROVIDER: dev-outbox
+      ENABLE_DEV_OUTBOX: "true"
       STORAGE_PROVIDER: local
       STORAGE_LOCAL_DIR: .local/ci-storage
       FORCE_RESEED_PASSWORDS: "true"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
         with:
           version: 12.18.0
@@ -63,7 +66,10 @@ jobs:
             ${{ runner.os }}-cargo-ci-
       - name: Security, leak and commit checks
         env:
-          CI_COMMIT_BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_COMMIT_BASE_SHA: ${{ github.event.before }}
           CI_COMMIT_HEAD_SHA: ${{ github.sha }}
         run: node scripts/ci-security-checks.mjs
       - name: Install Linux desktop check dependencies
@@ -79,6 +85,16 @@ jobs:
         run: pnpm db:migrate && pnpm db:seed:dev
       - name: PostgreSQL integration and RLS tests
         run: pnpm --filter @platform/api test:integration
+      - name: Edge sync check
+        run: pnpm check:edge-sync
+      - name: Supabase RLS and auth-hook tests
+        run: |
+          PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS platform_supabase_test WITH (FORCE); CREATE DATABASE platform_supabase_test OWNER postgres;"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d platform_supabase_test -v ON_ERROR_STOP=1 -f supabase/tests-support/auth-stub.sql
+          for f in $(ls supabase/migrations/*.sql | sort); do
+            PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d platform_supabase_test -v ON_ERROR_STOP=1 -f "$f"
+          done
+          SUPABASE_TEST_DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/platform_supabase_test" pnpm --filter @platform/supabase-tests test
       - name: Production builds
         run: pnpm build
       - name: Rust format, lint and tests
@@ -86,6 +102,15 @@ jobs:
           cargo +stable fmt --manifest-path apps/student-desktop/Cargo.toml --all -- --check
           cargo +stable clippy --manifest-path apps/student-desktop/Cargo.toml --all-targets -- -D warnings
           cargo +stable test --manifest-path apps/student-desktop/Cargo.toml
+      - name: Cargo audit
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo +stable install cargo-audit --locked
+          fi
+          # Documented expiring exceptions (expires 2027-01-15):
+          # - RUSTSEC-2026-0620: curve25519-dalek 4.1.3 AVX-512 (no ed25519-dalek stable release on 5.x yet)
+          # - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 (parameterized local queries only)
+          cargo audit --file apps/student-desktop/Cargo.lock --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0459
       - name: Dependency audit
         run: pnpm audit --audit-level high
 
@@ -115,11 +140,14 @@ jobs:
       COOKIE_SECRET: ci-only-cookie-secret-change-before-any-deployment-000002
       CORS_ORIGIN: http://localhost:3000,http://localhost:3100,http://127.0.0.1:3100
       EMAIL_PROVIDER: dev-outbox
+      ENABLE_DEV_OUTBOX: "true"
       STORAGE_PROVIDER: local
       STORAGE_LOCAL_DIR: .local/e2e-storage
       FORCE_RESEED_PASSWORDS: "true"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
         with:
           version: 12.18.0
@@ -140,7 +168,10 @@ jobs:
             ${{ runner.os }}-cargo-ci-
       - name: Security, leak and commit checks
         env:
-          CI_COMMIT_BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_COMMIT_BASE_SHA: ${{ github.event.before }}
           CI_COMMIT_HEAD_SHA: ${{ github.sha }}
         run: node scripts/ci-security-checks.mjs
       - run: pnpm install --frozen-lockfile
