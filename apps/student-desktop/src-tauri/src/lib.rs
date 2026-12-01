@@ -488,10 +488,13 @@ pub fn run() {
     };
 
     app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit)
-            && let Some(runs) = app_handle.try_state::<runner::RunRegistry>()
-        {
-            runs.cancel_all();
+        if matches!(event, tauri::RunEvent::Exit) {
+            runner::cancel_warmup();
+            if let Some(runs) = app_handle.try_state::<runner::RunRegistry>() {
+                runs.cancel_all();
+            }
+            // Bounded wait so exit does not abandon student or warm-up child processes.
+            runner::wait_for_idle(std::time::Duration::from_secs(5));
         }
     });
 }

@@ -145,6 +145,34 @@ impl Drop for RunPermit {
     }
 }
 
+/// Requests cancellation of any in-flight warm-up compile (used on app exit and sign-out).
+pub fn cancel_warmup() {
+    let (lock, _) = slots();
+    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flag) = &st.warmup_cancel {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits, bounded by `timeout`, until no user run or warm-up compile is still active, so an exit
+/// does not abandon child processes. Returns true if it went idle in time.
+pub fn wait_for_idle(timeout: Duration) -> bool {
+    let (lock, ready) = slots();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + timeout;
+    while st.user_runs > 0 || st.warmup_active {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let (next, _) = ready
+            .wait_timeout(st, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        st = next;
+    }
+    true
+}
+
 struct WorkDir(PathBuf);
 impl Drop for WorkDir {
     fn drop(&mut self) {
@@ -498,8 +526,11 @@ fn execute(
         }
     };
     let elapsed = start.elapsed().as_millis() as u64;
-    // Read the job's accounting, then end any processes the program left behind BEFORE joining
-    // the pipe readers: a surviving child holding stdout would otherwise block the reads.
+    // Every branch above reaps the direct child (kill branches signal the process group BEFORE
+    // waiting). We therefore never signal its Unix process-group id again after the loop: once
+    // the leader is reaped that id can be reused by an unrelated process, so a stray `kill(-pgid)`
+    // would hit an innocent group. A surviving grandchild that holds the pipe is handled by the
+    // partial-output path below instead of a late group kill.
     #[cfg(windows)]
     let stats = {
         let s = job.stats();
@@ -507,10 +538,7 @@ fn execute(
         s
     };
     #[cfg(not(windows))]
-    let stats = {
-        kill_tree(&mut child);
-        (0u64, false, false)
-    };
+    let stats = (0u64, false, false);
     let _ = join_bounded(writer, Duration::from_millis(500));
     // Keep partial output even if a reader outlives the deadline: a surviving child may still
     // hold the pipe, and discarding what was already read would misreport a correct program.
