@@ -55,6 +55,10 @@ export const attemptsList = (packId?: string, questionId?: string) => (desktop()
 export const attemptsDue = (limit: number) => (desktop(), invoke<AttemptRow[]>('attempts_due', { limit }));
 export const attemptsAck = (attemptIds: string[]) => (desktop(), invoke<number>('attempts_ack', { attemptIds }));
 export const attemptsPark = (attemptId: string, error: string) => (desktop(), invoke<number>('attempts_park', { attemptId, error }));
+export const attemptsPendingCount = () => (desktop(), invoke<number>('attempts_count_unsynced'));
+export const attemptsRetryLater = (attemptId: string, error: string) => (desktop(), invoke<number>('attempts_retry_later', { attemptId, error }));
+export const attemptsRetry = (attemptId: string) => (desktop(), invoke<number>('attempts_retry', { attemptId }));
+export const attemptsRequeueRetryable = () => (desktop(), invoke<number>('attempts_requeue_retryable'));
 export const activitySealBatch = (maxEvents = 2000) => (desktop(), invoke<SealedBatch | null>('activity_seal_batch', { maxEvents }));
 export const activityAckBatch = (batchId: string) => (desktop(), invoke<void>('activity_ack_batch', { batchId }));
 export const activityCounts = () => (desktop(), invoke<ActivityCounts>('activity_counts'));

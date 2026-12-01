@@ -464,6 +464,10 @@ pub fn run() {
             attempts_due,
             attempts_ack,
             attempts_park,
+            attempts_count_unsynced,
+            attempts_retry_later,
+            attempts_retry,
+            attempts_requeue_retryable,
             activity_append,
             activity_seal_batch,
             activity_ack_batch,
@@ -743,6 +747,45 @@ fn attempts_park(
     let uid = require_active_user(&active)?;
     let c = lock_store(&state)?;
     attempts::park(&c, &uid, &attempt_id, &error).map_err(|e| format!("IO: {e}"))
+}
+#[tauri::command]
+fn attempts_count_unsynced(
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<i64> {
+    let uid = require_active_user(&active)?;
+    let c = lock_store(&state)?;
+    attempts::count_unsynced(&c, &uid).map_err(|e| format!("IO: {e}"))
+}
+#[tauri::command]
+fn attempts_retry_later(
+    attempt_id: String,
+    error: String,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
+    let c = lock_store(&state)?;
+    attempts::retry_later(&c, &uid, &attempt_id, &error).map_err(|e| format!("IO: {e}"))
+}
+#[tauri::command]
+fn attempts_retry(
+    attempt_id: String,
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
+    let c = lock_store(&state)?;
+    attempts::retry(&c, &uid, &attempt_id).map_err(|e| format!("IO: {e}"))
+}
+#[tauri::command]
+fn attempts_requeue_retryable(
+    state: State<'_, Store>,
+    active: State<'_, ActiveUser>,
+) -> CmdResult<usize> {
+    let uid = require_active_user(&active)?;
+    let c = lock_store(&state)?;
+    attempts::requeue_retryable(&c, &uid).map_err(|e| format!("IO: {e}"))
 }
 #[tauri::command]
 fn activity_append(

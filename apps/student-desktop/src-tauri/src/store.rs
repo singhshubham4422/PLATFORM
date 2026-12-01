@@ -370,6 +370,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
     );
     "#,
     ),
+    (
+        7,
+        r#"
+    -- Retryable submission failures back off instead of parking permanently.
+    ALTER TABLE attempts ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE attempts ADD COLUMN next_attempt_at TEXT;
+    CREATE INDEX idx_attempts_backoff ON attempts (user_id, synced_at, next_attempt_at);
+    "#,
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

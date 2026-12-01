@@ -30,6 +30,7 @@ const attempt = (id: string, extra: Partial<AttemptRow> = {}): AttemptRow => ({
 function setup(over: { due?: AttemptRow[]; session?: boolean; upsert?: (rows: unknown[]) => { error: null | { message: string; code?: string }; status: number } } = {}) {
   const calls: string[] = [];
   const headers: string[] = [];
+  const retried = new Set<string>();
   let due = [...(over.due ?? [])];
   let batches = [{ batchId: 'b1', gzBase64: btoa('gz'), sha256: 'f'.repeat(64), sizeBytes: 2, eventCount: 3 }];
   const cursors = new Map<string, string>();
@@ -78,7 +79,8 @@ function setup(over: { due?: AttemptRow[]; session?: boolean; upsert?: (rows: un
     }) as unknown as typeof fetch,
     isOnline: () => true,
     store: {
-      attemptsDue: async () => due.filter((a) => !a.syncedAt && !a.syncError),
+      attemptsDue: async () => due.filter((a) => !a.syncedAt && !a.syncError && !retried.has(a.attemptId)),
+      attemptsPendingCount: async () => due.filter((a) => !a.syncedAt && !a.syncError).length,
       attemptsAck: vi.fn(async (ids: string[]) => {
         calls.push(`ack:${ids.join(',')}`);
         due = due.map((a) => (ids.includes(a.attemptId) ? { ...a, syncedAt: 'now' } : a));
@@ -87,6 +89,21 @@ function setup(over: { due?: AttemptRow[]; session?: boolean; upsert?: (rows: un
       attemptsPark: vi.fn(async (id: string, error: string) => {
         calls.push(`park:${id}:${error}`);
         due = due.map((a) => (a.attemptId === id ? { ...a, syncError: error } : a));
+        return 1;
+      }),
+      attemptsRetryLater: vi.fn(async (id: string, error: string) => {
+        calls.push(`retryLater:${id}:${error}`);
+        retried.add(id);
+        return 1;
+      }),
+      attemptsRetry: vi.fn(async (id: string) => {
+        calls.push(`retry:${id}`);
+        retried.delete(id);
+        due = due.map((a) => (a.attemptId === id ? { ...a, syncError: null } : a));
+        return 1;
+      }),
+      attemptsRequeueRetryable: vi.fn(async () => {
+        calls.push('requeue');
         return 1;
       }),
       attemptsListParked: async () => due.filter((a) => a.syncError),
@@ -257,6 +274,67 @@ describe('offline sync engine', () => {
     expect(brokerCalls.every((c) => c[2] === 'tok-a')).toBe(true);
     expect(headers.length).toBeGreaterThan(0);
     expect(headers.every((h) => h === 'Authorization=Bearer tok-a')).toBe(true);
+  });
+
+  it('backs off instead of parking a practice attempt refused with 403 (owner mismatch)', async () => {
+    const { deps, calls } = setup({
+      due: [attempt('mismatch')],
+      upsert: () => ({ error: { message: 'OWNER_MISMATCH', code: '42501' }, status: 403 }),
+    });
+    const s = await new OfflineSync(deps).syncNow();
+    expect(calls).toContain('retryLater:mismatch:42501');
+    expect(calls.some((c) => c.startsWith('park:'))).toBe(false);
+    expect(s.parked).toEqual([]);
+    expect(s.pendingSubmissions).toBe(1);
+  });
+
+  it('still parks a practice attempt refused with a definitive 4xx (e.g. 409)', async () => {
+    const { deps, calls } = setup({
+      due: [attempt('bad')],
+      upsert: () => ({ error: { message: 'fk', code: '23503' }, status: 409 }),
+    });
+    await new OfflineSync(deps).syncNow();
+    expect(calls).toContain('park:bad:23503');
+    expect(calls).not.toContain('retryLater:bad:23503');
+  });
+
+  it('retries owner-mismatch assessment rejections and parks only validation failures', async () => {
+    const aid = 'e0000000-0000-4000-8000-000000000001';
+    const { deps, calls } = setup({
+      due: [
+        attempt('own', { assessmentId: aid, packId: `${aid}@1` }),
+        attempt('sig', { assessmentId: aid, packId: `${aid}@1` }),
+        attempt('ok', { assessmentId: aid, packId: `${aid}@1` }),
+      ],
+    });
+    deps.broker = vi.fn(async (name: string) => {
+      calls.push(`broker:${name}`);
+      if (name === 'submit-assessment-attempts') {
+        return {
+          accepted: ['ok'],
+          duplicates: [],
+          rejected: [
+            { id: 'own', error: 'OWNER_MISMATCH' },
+            { id: 'sig', error: 'SIGNATURE_INVALID' },
+          ],
+        };
+      }
+      return { ok: true };
+    }) as SyncDeps['broker'];
+    await new OfflineSync(deps).syncNow();
+    expect(calls).toContain('retryLater:own:OWNER_MISMATCH');
+    expect(calls).toContain('park:sig:SIGNATURE_INVALID');
+    expect(calls).not.toContain('park:own:OWNER_MISMATCH');
+  });
+
+  it('retries a parked attempt on demand and requeues rows parked by the old bug', async () => {
+    const { deps, calls } = setup({ due: [attempt('p1', { syncError: 'OWNER_MISMATCH' })] });
+    const engine = new OfflineSync(deps);
+    await engine.retryParked('p1');
+    expect(calls).toContain('retry:p1');
+    expect(calls).toContain('ack:p1');
+    await engine.requeueParkedRetryable();
+    expect(calls).toContain('requeue');
   });
 
   it('re-checks the owner immediately before the write and uploads nothing after a switch', async () => {

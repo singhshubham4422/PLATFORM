@@ -8,7 +8,7 @@
 use crate::device;
 use crate::runner::{Mode, RunResult};
 use crate::secrets::SecretStore;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -205,10 +205,12 @@ pub fn list(
         .collect()
 }
 
-/// Unsynced, unparked SUBMIT attempts, oldest first. RUN attempts never sync.
+/// Unsynced, unparked SUBMIT attempts whose backoff window has passed, oldest first.
+/// RUN attempts never sync.
 pub fn due(conn: &Connection, user_id: &str, limit: i64) -> rusqlite::Result<Vec<AttemptRow>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM attempts WHERE user_id = ?1 AND mode = 'SUBMIT' AND synced_at IS NULL AND sync_error IS NULL
+         AND (next_attempt_at IS NULL OR next_attempt_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          ORDER BY monotonic_seq ASC LIMIT ?2"
     );
     let mut s = conn.prepare(&sql)?;
@@ -236,6 +238,83 @@ pub fn park(conn: &Connection, user_id: &str, id: &str, error: &str) -> rusqlite
     conn.execute(
         "UPDATE attempts SET sync_error = ?3 WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
         params![user_id, id, error],
+    )
+}
+
+/// Schedules a retry instead of parking: used for 403/408/429 and owner mismatch, which
+/// are not proof the work is invalid. Exponential backoff per attempt: 30 s … 30 min.
+pub fn retry_later(
+    conn: &Connection,
+    user_id: &str,
+    id: &str,
+    _error: &str,
+) -> rusqlite::Result<usize> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT attempt_count FROM attempts WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
+            params![user_id, id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let delay = (30_i64 << count.min(6)).min(1800);
+    conn.execute(
+        "UPDATE attempts SET attempt_count = attempt_count + 1,
+             next_attempt_at = strftime('%Y-%m-%dT%H:%M:%fZ','now', '+' || ?3 || ' seconds')
+         WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
+        params![user_id, id, delay],
+    )
+}
+
+/// Manual retry action: clears a park (or backoff) so the row is due again immediately.
+pub fn retry(conn: &Connection, user_id: &str, id: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE attempts SET sync_error = NULL, next_attempt_at = NULL, attempt_count = 0
+         WHERE user_id = ?1 AND attempt_id = ?2 AND synced_at IS NULL",
+        params![user_id, id],
+    )
+}
+
+/// Parking codes written by earlier releases for failures that are actually retryable
+/// (owner mismatch, network-ish 4xx, edge insert failures). Definitive validation
+/// failures (signature, hash, attempts-exceeded, …) stay parked.
+const RETRYABLE_PARKED: &[&str] = &[
+    "OWNER_MISMATCH",
+    "PROFILE_REQUIRED",
+    "INSERT_FAILED",
+    "DEVICE_NOT_REGISTERED",
+    "NOT_ENROLLED",
+    "ASSESSMENT_NOT_FOUND",
+    "42501",
+    "HTTP_403",
+    "HTTP_408",
+    "HTTP_429",
+    "NETWORK",
+    "TIMEOUT",
+];
+
+/// Requeues every row an older release parked with a retryable code. Returns how many.
+pub fn requeue_retryable(conn: &Connection, user_id: &str) -> rusqlite::Result<usize> {
+    let list = RETRYABLE_PARKED
+        .iter()
+        .map(|c| format!("'{}'", c.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute(
+        &format!(
+            "UPDATE attempts SET sync_error = NULL, next_attempt_at = NULL, attempt_count = 0
+             WHERE user_id = ?1 AND synced_at IS NULL AND sync_error IN ({list})"
+        ),
+        params![user_id],
+    )
+}
+
+/// Unsynced, unparked submits regardless of backoff (for the pending counter).
+pub fn count_unsynced(conn: &Connection, user_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE user_id = ?1 AND mode = 'SUBMIT' AND synced_at IS NULL AND sync_error IS NULL",
+        params![user_id],
+        |r| r.get(0),
     )
 }
 
@@ -450,5 +529,74 @@ mod tests {
             .as_deref(),
             Some("INVALID_ATTEMPT")
         );
+    }
+
+    #[test]
+    fn retry_later_backs_off_then_manual_retry_and_requeue_recover_work() {
+        let mut c = db();
+        let s = MemorySecrets::default();
+        record(&mut c, &s, &ctx(), &result(Mode::Submit, "a1"))
+            .unwrap()
+            .unwrap();
+        record(&mut c, &s, &ctx(), &result(Mode::Submit, "a2"))
+            .unwrap()
+            .unwrap();
+
+        // A 403/408/429-style failure backs off instead of parking.
+        retry_later(&c, "user-a", "a1", "HTTP_403").unwrap();
+        assert!(
+            due(&c, "user-a", 50)
+                .unwrap()
+                .iter()
+                .all(|r| r.attempt_id != "a1"),
+            "backoff must keep the row out of the due set"
+        );
+        let count: i64 = c
+            .query_row(
+                "SELECT attempt_count FROM attempts WHERE attempt_id='a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        // Once the backoff window passes the row is due again, still unsynced and unparked.
+        c.execute(
+            "UPDATE attempts SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE attempt_id='a1'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            due(&c, "user-a", 50)
+                .unwrap()
+                .iter()
+                .any(|r| r.attempt_id == "a1")
+        );
+
+        // The manual retry action clears a park and resets backoff.
+        park(&c, "user-a", "a1", "OWNER_MISMATCH").unwrap();
+        assert!(
+            !due(&c, "user-a", 50)
+                .unwrap()
+                .iter()
+                .any(|r| r.attempt_id == "a1")
+        );
+        assert_eq!(retry(&c, "user-a", "a1").unwrap(), 1);
+        assert!(
+            due(&c, "user-a", 50)
+                .unwrap()
+                .iter()
+                .any(|r| r.attempt_id == "a1")
+        );
+
+        // Rows parked by the old bug (retryable codes) are requeued; definitive ones stay parked.
+        park(&c, "user-a", "a1", "42501").unwrap();
+        park(&c, "user-a", "a2", "SIGNATURE_INVALID").unwrap();
+        assert_eq!(requeue_retryable(&c, "user-a").unwrap(), 1);
+        let ids: Vec<_> = due(&c, "user-a", 50)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.attempt_id)
+            .collect();
+        assert_eq!(ids, vec!["a1"]);
     }
 }

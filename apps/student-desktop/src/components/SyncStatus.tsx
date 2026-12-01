@@ -33,10 +33,24 @@ export const SyncStatus: React.FC<{ engine: OfflineSync }> = ({ engine }) => {
           <ul>
             {s.parked.map((p) => (
               <li key={p.attemptId}>
-                {p.attemptId.slice(0, 8)} — {p.error}
+                {p.attemptId.slice(0, 8)} — {p.error}{' '}
+                <button
+                  className="btn btn-secondary btn-sm"
+                  disabled={s.state === 'syncing'}
+                  onClick={() => void engine.retryParked(p.attemptId)}
+                >
+                  Retry
+                </button>
               </li>
             ))}
           </ul>
+          <button
+            className="btn btn-secondary btn-sm"
+            disabled={s.state === 'syncing'}
+            onClick={() => void engine.requeueParkedRetryable()}
+          >
+            Requeue submissions refused by an older version
+          </button>
         </details>
       )}
       {s.updatesAvailable.length > 0 && <p style={{ margin: '4px 0' }}>{s.updatesAvailable.length} large course update(s) available in Platform.</p>}

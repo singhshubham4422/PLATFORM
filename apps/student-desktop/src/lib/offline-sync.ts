@@ -59,6 +59,10 @@ export interface SyncDeps {
     attemptsDue(limit: number): Promise<AttemptRow[]>;
     attemptsAck(ids: string[]): Promise<number>;
     attemptsPark(id: string, error: string): Promise<number>;
+    attemptsRetryLater(id: string, error: string): Promise<number>;
+    attemptsRetry(id: string): Promise<number>;
+    attemptsRequeueRetryable(): Promise<number>;
+    attemptsPendingCount(): Promise<number>;
     attemptsListParked(): Promise<AttemptRow[]>;
     activitySealBatch(max: number): Promise<SealedBatch | null>;
     activityAckBatch(id: string): Promise<void>;
@@ -82,6 +86,17 @@ const MAX_BATCHES_PER_RUN = 10;
 const AUTO_INSTALL_MAX_BYTES = 50 * 1024 * 1024;
 export const FEEDBACK_CURSOR = 'feedback:v1';
 const DEVICE_CURSOR = 'device-registered:v1';
+
+// Not proof the work is invalid: retry with backoff instead of parking.
+const RETRYABLE_STATUSES = new Set([401, 403, 408, 429]);
+// Server rejections that are retryable rather than definitive validation failures.
+const RETRYABLE_REJECTIONS = new Set([
+  'OWNER_MISMATCH',
+  'INSERT_FAILED',
+  'DEVICE_NOT_REGISTERED',
+  'NOT_ENROLLED',
+  'ASSESSMENT_NOT_FOUND',
+]);
 
 const statusOf = (e: unknown): number => (e && typeof e === 'object' && 'status' in e ? Number((e as { status: unknown }).status) : 0);
 const codeOf = (e: unknown): string => (e && typeof e === 'object' && 'code' in e ? String((e as { code: unknown }).code) : e instanceof Error ? e.message : 'ERROR');
@@ -200,6 +215,19 @@ export class OfflineSync {
     this.set({ state: 'idle', lastError: null, pendingSubmissions: 0, pendingBatches: 0, parked: [], updatesAvailable: [] });
   }
 
+  /** Manual retry action for a parked submission; syncs immediately afterwards. */
+  async retryParked(attemptId: string): Promise<void> {
+    await this.deps.store.attemptsRetry(attemptId);
+    await this.syncNow();
+  }
+
+  /** Requeues submissions parked by older releases for retryable failures. */
+  async requeueParkedRetryable(): Promise<number> {
+    const requeued = await this.deps.store.attemptsRequeueRetryable();
+    if (requeued > 0) await this.syncNow();
+    return requeued;
+  }
+
   /** Runs one sync now (or joins the one in progress). */
   syncNow(): Promise<SyncStatus> {
     if (this.running) return this.running;
@@ -261,13 +289,13 @@ export class OfflineSync {
   }
 
   private async refreshCounts() {
-    const [due, counts, parked] = await Promise.all([
-      this.deps.store.attemptsDue(200),
+    const [pendingSubmissions, counts, parked] = await Promise.all([
+      this.deps.store.attemptsPendingCount(),
       this.deps.store.activityCounts(),
       this.deps.store.attemptsListParked(),
     ]);
     this.set({
-      pendingSubmissions: due.length,
+      pendingSubmissions,
       pendingBatches: counts.pendingBatches + (counts.pendingEvents > 0 ? 1 : 0),
       parked: parked.map((a) => ({ attemptId: a.attemptId, error: a.syncError ?? 'ERROR' })),
     });
@@ -381,7 +409,12 @@ export class OfflineSync {
         this.ensureActive(gen, signal); // before the ack
         await this.deps.store.attemptsAck([a.attemptId]);
       } else if (one.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');
-      else if (one.status >= 400 && one.status < 500) {
+      else if (RETRYABLE_STATUSES.has(one.status)) {
+        // Owner mismatch (trigger raises 42501 → HTTP 403), timeout and rate-limit are not
+        // proof the work is invalid; back off and retry instead of parking.
+        this.ensureActive(gen, signal); // before the retry mark
+        await this.deps.store.attemptsRetryLater(a.attemptId, one.error.code ?? `HTTP_${one.status}`);
+      } else if (one.status >= 400 && one.status < 500) {
         this.ensureActive(gen, signal); // before the park
         await this.deps.store.attemptsPark(a.attemptId, one.error.code ?? `HTTP_${one.status}`);
       } else throw new TransientError(one.error.message);
@@ -415,8 +448,12 @@ export class OfflineSync {
       await this.deps.store.attemptsAck(done);
     }
     for (const r of res.rejected) {
-      this.ensureActive(gen, signal); // before the park
-      await this.deps.store.attemptsPark(r.id, r.error);
+      this.ensureActive(gen, signal); // before the write
+      if (RETRYABLE_REJECTIONS.has(r.error)) {
+        await this.deps.store.attemptsRetryLater(r.id, r.error);
+      } else {
+        await this.deps.store.attemptsPark(r.id, r.error);
+      }
     }
   }
 
