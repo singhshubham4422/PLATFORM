@@ -34,13 +34,29 @@ async function withRetries<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   throw lastErr;
 }
 
+export interface KeychainStorage extends SupportedStorage {
+  /**
+   * Re-reads the committed entry from the backend, bypassing the in-memory cache.
+   * Used to pick up a session a sibling tab/process rotated (refresh-token reuse)
+   * and to prove the reload-storage path actually reloads. Rejects (leaving the
+   * cache intact) on a backend read error so the caller can treat it as transient.
+   */
+  reload(): Promise<void>;
+}
+
+/** Returns the reload() capability of a storage adapter, if it has one. */
+export function storageReload(storage: SupportedStorage | null | undefined): (() => Promise<void>) | null {
+  const fn = (storage as Partial<KeychainStorage> | null | undefined)?.reload;
+  return typeof fn === 'function' ? fn.bind(storage) : null;
+}
+
 /** supabase-js storage adapter: all keys live in one keychain entry as a small JSON object. */
 export function createKeychainStorage(backend?: {
   load: () => Promise<string | null>;
   save: (value: string) => Promise<void>;
   clear: () => Promise<void>;
   onError?: (err: KeychainStorageError) => void;
-}): SupportedStorage {
+}): KeychainStorage {
   const io =
     backend ??
     (isTauri()
@@ -105,6 +121,16 @@ export function createKeychainStorage(backend?: {
     }
     cache = bag;
   };
+  const reload = async (): Promise<void> => {
+    const prev = cache;
+    cache = null;
+    try {
+      await read();
+    } catch (e) {
+      cache = prev;
+      throw e;
+    }
+  };
   return {
     getItem: (key) => serialize(async () => (await read())[key] ?? null),
     setItem: (key, value) => serialize(async () => write({ ...(await read()), [key]: value })),
@@ -113,6 +139,7 @@ export function createKeychainStorage(backend?: {
         const { [key]: _removed, ...rest } = await read();
         await write(rest);
       }),
+    reload: () => serialize(reload),
   };
 }
 
@@ -183,6 +210,19 @@ export async function inspectStoredSession(
   const resolveAlreadyUsed = async (reason: string): Promise<StoredSessionState> => {
     let snap: ReloadedSession | null = null;
     let snapUserId: string | null = null;
+    const reload = storageReload(storage);
+    if (reload) {
+      try {
+        await reload();
+      } catch (e) {
+        // A keychain read error is transient, never proof the session is dead.
+        return {
+          kind: 'refresh_failed_transient',
+          userId: rawUserId ?? '',
+          reason: e instanceof Error ? e.message : String(e),
+        };
+      }
+    }
     if (storage) {
       try {
         const raw = await storage.getItem(AUTH_STORAGE_KEY);

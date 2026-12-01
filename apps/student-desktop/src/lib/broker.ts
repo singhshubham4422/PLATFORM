@@ -16,11 +16,16 @@ export class BrokerError extends Error {
 export async function callBroker<T>(
   name: string,
   body: unknown,
-  deps: { sb?: SupabaseClient; functionsUrl?: string; fetchImpl?: typeof fetch } = {},
+  deps: { sb?: SupabaseClient; functionsUrl?: string; fetchImpl?: typeof fetch; token?: string } = {},
 ): Promise<T> {
-  const sb = deps.sb ?? getSupabase();
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token;
+  // Prefer an explicitly captured token (sync run binding) over the live session so a
+  // mid-run user switch can never send one student's work under another's token.
+  let token = deps.token;
+  if (!token) {
+    const sb = deps.sb ?? getSupabase();
+    const { data } = await sb.auth.getSession();
+    token = data.session?.access_token;
+  }
   if (!token) throw new BrokerError(401, 'NOT_SIGNED_IN', 'Sign in to continue');
   const url = `${deps.functionsUrl ?? offlineConfig().functionsUrl}/${name}`;
   let res: Response;

@@ -29,27 +29,41 @@ const attempt = (id: string, extra: Partial<AttemptRow> = {}): AttemptRow => ({
 
 function setup(over: { due?: AttemptRow[]; session?: boolean; upsert?: (rows: unknown[]) => { error: null | { message: string; code?: string }; status: number } } = {}) {
   const calls: string[] = [];
+  const headers: string[] = [];
   let due = [...(over.due ?? [])];
   let batches = [{ batchId: 'b1', gzBase64: btoa('gz'), sha256: 'f'.repeat(64), sizeBytes: 2, eventCount: 3 }];
   const cursors = new Map<string, string>();
-  const upsert = vi.fn(async (rows: unknown[]) => {
+  type Result = { data: unknown; error: null | { message: string; code?: string }; status: number };
+  // A thenable PostgREST-like builder that records an explicitly bound Authorization header.
+  const builder = (run: () => Result) => {
+    const b: { setHeader: (n: string, v: string) => unknown; then: (onF: (v: Result) => unknown, onR?: (e: unknown) => unknown) => Promise<unknown> } = {
+      setHeader: (n: string, v: string) => {
+        headers.push(`${n}=${v}`);
+        return b;
+      },
+      then: (onF, onR) => (async () => run())().then(onF, onR),
+    };
+    return b;
+  };
+  const upsert = vi.fn((rows: unknown[], _opts?: unknown) => {
     calls.push('upsert');
-    return { data: null, ...(over.upsert ? over.upsert(rows) : { error: null, status: 201 }) };
+    return builder(() => ({ data: null, ...(over.upsert ? over.upsert(rows) : { error: null, status: 201 }) }));
   });
   const deps: SyncDeps = {
     sb: {
-      auth: { getSession: async () => ({ data: { session: over.session === false ? null : { access_token: 't' } } }) },
+      auth: { getSession: async () => ({ data: { session: over.session === false ? null : { access_token: 'tok-a', user: { id: 'user-a' } } } }) },
       from: (table: string) => ({
-        upsert,
+        upsert: (rows: unknown[], opts: unknown) => upsert(rows, opts),
         select: () => ({
-          eq: async () => {
-            calls.push(`select:${table}`);
-            return { data: [{ submission_id: 's1', body: 'Nice', score_override: null, created_at: 'x', submissions: { question_id: 'q1', pack_id: 'p@1' } }], error: null, status: 200 };
-          },
+          eq: () =>
+            builder(() => {
+              calls.push(`select:${table}`);
+              return { data: [{ submission_id: 's1', body: 'Nice', score_override: null, created_at: 'x', submissions: { question_id: 'q1', pack_id: 'p@1' } }], error: null, status: 200 };
+            }),
         }),
       }),
-    },
-    broker: vi.fn(async (name: string, body: unknown) => {
+    } as unknown as SyncDeps['sb'],
+    broker: vi.fn(async (name: string, body: unknown, _token?: string) => {
       calls.push(`broker:${name}`);
       if (name === 'activity-upload-url') return { uploadUrl: 'https://put.example/obj', objectPath: 'raw/x', expiresAt: 'x' };
       if (name === 'submit-assessment-attempts') {
@@ -98,7 +112,7 @@ function setup(over: { due?: AttemptRow[]; session?: boolean; upsert?: (rows: un
       }),
     },
   };
-  return { deps, calls, cursors, upsert };
+  return { deps, calls, headers, cursors, upsert };
 }
 
 describe('offline sync engine', () => {
@@ -221,7 +235,7 @@ describe('offline sync engine', () => {
     deps.expectedUserId = () => current;
     deps.sb.auth.getSession = async () => ({ data: { session: { access_token: 't', user: { id: 'user-a' } } } });
     // Simulate a user switch during the practice upsert await.
-    upsert.mockImplementation(async () => {
+    (upsert as unknown as { mockImplementation: (f: () => Promise<unknown>) => void }).mockImplementation(async () => {
       calls.push('upsert');
       current = 'user-b';
       return { data: null, error: null, status: 201 };
@@ -229,5 +243,32 @@ describe('offline sync engine', () => {
     const s = await new OfflineSync(deps).syncNow();
     expect(s.state).toBe('paused-auth');
     expect(calls).not.toContain('ack:a1');
+  });
+
+  it('binds every network call to the access token captured at run start, not the live session', async () => {
+    const { deps, headers } = setup({ due: [attempt('a1')] });
+    deps.expectedUserId = () => 'user-a';
+    // A live session that would rotate to tok-b after the first read must not leak in.
+    let reads = 0;
+    deps.sb.auth.getSession = async () => ({ data: { session: { access_token: reads++ === 0 ? 'tok-a' : 'tok-b', user: { id: 'user-a' } } } });
+    await new OfflineSync(deps).syncNow();
+    const brokerCalls = (deps.broker as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    expect(brokerCalls.length).toBeGreaterThan(0);
+    expect(brokerCalls.every((c) => c[2] === 'tok-a')).toBe(true);
+    expect(headers.length).toBeGreaterThan(0);
+    expect(headers.every((h) => h === 'Authorization=Bearer tok-a')).toBe(true);
+  });
+
+  it('re-checks the owner immediately before the write and uploads nothing after a switch', async () => {
+    let current = 'user-a';
+    const { deps, calls } = setup({ due: [attempt('a1', { userId: 'user-a' })] });
+    deps.expectedUserId = () => current;
+    deps.store.attemptsDue = async () => {
+      current = 'user-b'; // switch happens between the loop check and the write
+      return [attempt('a1')];
+    };
+    const s = await new OfflineSync(deps).syncNow();
+    expect(s.state).toBe('paused-auth');
+    expect(calls).not.toContain('upsert');
   });
 });

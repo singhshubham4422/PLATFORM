@@ -158,6 +158,82 @@ describe('real auth-js client offline launch & error classification', () => {
     expect(state.kind).toBe('revoked');
   });
 
+  it('treats a keychain read error during already-used reload as transient, never revoked', async () => {
+    const baseMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+    const expSec = Math.floor(baseMs / 1000) + 3600;
+    const stored = JSON.stringify({
+      [AUTH_STORAGE_KEY]: JSON.stringify({
+        access_token: makeJwt('user-1', expSec),
+        refresh_token: 'rt-used',
+        expires_in: 3600,
+        expires_at: expSec,
+        token_type: 'bearer',
+        user: { id: 'user-1', email: 's@college.edu' },
+      }),
+    });
+    let loads = 0;
+    const storage = createKeychainStorage({
+      load: async () => {
+        loads += 1;
+        if (loads === 1) return stored; // initial read succeeds and caches
+        throw new Error('keychain locked'); // the uncached reload then fails
+      },
+      save: async () => undefined,
+      clear: async () => undefined,
+    });
+
+    // Transport stub: getSession rejects with an already-used refresh token. This exercises
+    // our classification + uncached-reload path without auth-js's own session teardown.
+    const sb = {
+      auth: {
+        getSession: async () => {
+          throw { name: 'AuthApiError', code: 'refresh_token_already_used', status: 400, message: 'Invalid Refresh Token: Already Used' };
+        },
+      },
+    } as unknown as Parameters<typeof inspectStoredSession>[0];
+
+    const state = await inspectStoredSession(sb, storage, 5000);
+    expect(state).toMatchObject({ kind: 'refresh_failed_transient', userId: 'user-1' });
+    // The only copy of the session must not be erased by a transient backend error.
+    expect(await storage.getItem(AUTH_STORAGE_KEY)).not.toBeNull();
+  });
+
+  it('keeps a still-valid session signed in when a proactive refresh is rejected as already-used', async () => {
+    const baseMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+    // 10s left on the access token: auth-js preserves the session on a proactive-refresh
+    // failure, so a stray already-used token must not sign the student out.
+    const expSec = Math.floor(baseMs / 1000) + 10;
+    const storage = createKeychainStorage({
+      load: async () =>
+        JSON.stringify({
+          [AUTH_STORAGE_KEY]: JSON.stringify({
+            access_token: makeJwt('user-1', expSec),
+            refresh_token: 'rt-used',
+            expires_in: 3600,
+            expires_at: expSec,
+            token_type: 'bearer',
+            user: { id: 'user-1', email: 's@college.edu' },
+          }),
+        }),
+      save: async () => undefined,
+      clear: async () => undefined,
+    });
+    vi.spyOn(Date, 'now').mockReturnValue(baseMs);
+    const fakeFetch: typeof fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error_code: 'refresh_token_already_used', msg: 'Invalid Refresh Token: Already Used' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const sb = createClient('https://example.supabase.co', 'anon-key', {
+      global: { fetch: fakeFetch },
+      auth: { storage, storageKey: AUTH_STORAGE_KEY, persistSession: true, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+
+    const state = await inspectStoredSession(sb, storage, 5000);
+    expect(state).toMatchObject({ kind: 'valid', userId: 'user-1' });
+  });
+
   it('classifies 403 user_not_found as invalid_session and PGRST301 as refresh-and-retry', async () => {
     const baseMs = Date.UTC(2026, 11, 1, 10, 0, 0);
     const expSec = Math.floor(baseMs / 1000) + 3600;

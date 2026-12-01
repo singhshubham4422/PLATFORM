@@ -16,7 +16,7 @@ export function getOfflineSync(): OfflineSync {
   if (engine) return engine;
   engine = new OfflineSync({
     sb: getSupabase() as unknown as SyncSupabase,
-    broker: (name, body) => callBroker(name, body),
+    broker: (name, body, token) => callBroker(name, body, { token }),
     fetchImpl: (...args) => fetch(...args),
     isOnline: () => navigator.onLine,
     expectedUserId: () => expectedUser,

@@ -35,18 +35,23 @@ interface PgResult<T = unknown> {
   status: number;
 }
 
+/** A PostgREST builder we can bind an explicit token to (supabase-js setHeader). */
+export interface SyncBuilder<T> extends PromiseLike<T> {
+  setHeader?(name: string, value: string): SyncBuilder<T>;
+}
+
 /** The small part of supabase-js the engine needs (easy to mock). */
 export interface SyncSupabase {
   auth: { getSession(): Promise<{ data: { session: { access_token: string; user?: { id: string } } | null } }> };
   from(table: string): {
-    upsert(rows: unknown[], opts: { onConflict: string; ignoreDuplicates: boolean }): PromiseLike<PgResult>;
-    select(cols: string): { eq(col: string, v: unknown): PromiseLike<PgResult<unknown[]>> };
+    upsert(rows: unknown[], opts: { onConflict: string; ignoreDuplicates: boolean }): SyncBuilder<PgResult>;
+    select(cols: string): { eq(col: string, v: unknown): SyncBuilder<PgResult<unknown[]>> };
   };
 }
 
 export interface SyncDeps {
   sb: SyncSupabase;
-  broker: <T>(name: string, body: unknown) => Promise<T>;
+  broker: <T>(name: string, body: unknown, token?: string) => Promise<T>;
   fetchImpl: typeof fetch;
   isOnline: () => boolean;
   expectedUserId?: () => string | null;
@@ -149,8 +154,13 @@ export class OfflineSync {
   private interval: ReturnType<typeof setInterval> | null = null;
   private generation = 0;
   private abortController: AbortController | null = null;
-  /** The session user this run is bound to; checked before every write/ack. */
-  private boundUid: string | null = null;
+  /**
+   * The immutable {userId, accessToken} this run is bound to at start. Every network
+   * call uses this captured token (never the live session at call time) and the user
+   * is re-checked before every write/ack/park, so a mid-run switch can never upload
+   * or acknowledge one student's work with another student's token.
+   */
+  private boundAuth: { userId: string; accessToken: string } | null = null;
   private listeners = new Set<(s: SyncStatus) => void>();
   status: SyncStatus = {
     state: 'idle',
@@ -180,7 +190,7 @@ export class OfflineSync {
     this.generation += 1;
     this.abortController?.abort();
     this.abortController = null;
-    this.boundUid = null;
+    this.boundAuth = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.interval) clearInterval(this.interval);
@@ -200,7 +210,7 @@ export class OfflineSync {
       if (this.generation === gen) {
         this.running = null;
         this.abortController = null;
-        this.boundUid = null;
+        this.boundAuth = null;
       }
     });
     return this.running;
@@ -210,14 +220,24 @@ export class OfflineSync {
     if (gen !== this.generation || signal.aborted) {
       throw new SyncAuthError('SYNC_CANCELLED');
     }
-    // Re-check user binding before every write/ack: if the ActiveUser switched since this
-    // run bound its session, stop so we never write or ack one user's data as another.
-    if (this.boundUid) {
+    // Ownership guard, invoked immediately BEFORE every write/ack/park: if the
+    // ActiveUser switched since this run captured its session, stop so we never
+    // write or acknowledge one user's data as another.
+    if (this.boundAuth) {
       const expectedNow = this.deps.expectedUserId?.() ?? null;
-      if (expectedNow && expectedNow !== this.boundUid) {
+      if (expectedNow && expectedNow !== this.boundAuth.userId) {
         throw new SyncAuthError('USER_MISMATCH');
       }
     }
+  }
+
+  /** Binds an explicit bearer token to a PostgREST builder (never the live session). */
+  private withToken<T>(builder: SyncBuilder<T>): SyncBuilder<T> {
+    const token = this.boundAuth?.accessToken;
+    if (token && typeof builder.setHeader === 'function') {
+      return builder.setHeader('Authorization', `Bearer ${token}`);
+    }
+    return builder;
   }
 
   start(intervalMs = 5 * 60_000): () => void {
@@ -260,11 +280,12 @@ export class OfflineSync {
       return this.status;
     }
     this.set({ state: 'syncing', lastError: null });
-    this.boundUid = null;
+    this.boundAuth = null;
     try {
       const { data } = await this.deps.sb.auth.getSession();
       this.ensureActive(gen, signal);
       if (!data.session) throw new SyncAuthError('NOT_SIGNED_IN');
+      const accessToken = data.session.access_token;
       const sessionUid = data.session.user?.id ?? null;
       const expected = this.deps.expectedUserId?.() ?? null;
       // Fail closed: when a specific user is expected, the session must carry that same id.
@@ -272,8 +293,10 @@ export class OfflineSync {
       if (expected && (!sessionUid || sessionUid !== expected)) {
         throw new SyncAuthError('USER_MISMATCH');
       }
-      this.boundUid = sessionUid;
-      await this.registerDevice();
+      if (!sessionUid) throw new SyncAuthError('USER_MISMATCH');
+      // Capture an immutable {userId, accessToken} for the whole run.
+      this.boundAuth = { userId: sessionUid, accessToken };
+      await this.registerDevice(gen, signal);
       this.ensureActive(gen, signal);
       await this.pushAttempts(gen, signal);
       this.ensureActive(gen, signal);
@@ -299,15 +322,18 @@ export class OfflineSync {
     return this.status;
   }
 
-  private async registerDevice() {
+  private async registerDevice(gen: number, signal: AbortSignal) {
     const dev = await this.deps.store.deviceInfo();
     if (!dev.publicKey) return; // no secure storage: practice still syncs unsigned
     const marker = `${dev.deviceId}:${dev.publicKey}`;
     if ((await this.deps.store.getCursor(DEVICE_CURSOR)) === marker) return;
     try {
-      await this.deps.broker('register-device', { deviceId: dev.deviceId, publicKey: dev.publicKey });
+      this.ensureActive(gen, signal);
+      await this.deps.broker('register-device', { deviceId: dev.deviceId, publicKey: dev.publicKey }, this.boundAuth?.accessToken);
+      this.ensureActive(gen, signal);
       await this.deps.store.setCursor(DEVICE_CURSOR, marker);
     } catch (e) {
+      if (e instanceof SyncAuthError) throw e;
       if (statusOf(e) === 409) {
         this.set({ lastError: 'This device key does not match the registered one; assessments cannot be uploaded from it.' });
         return;
@@ -336,9 +362,11 @@ export class OfflineSync {
     const courseOf = (a: AttemptRow) => packs.get(a.packId)?.courseId ?? a.packId.split('@')[0]!;
     const table = this.deps.sb.from('submissions');
     const opts = { onConflict: 'id', ignoreDuplicates: true };
-    const res = await table.upsert(rows.map((a) => toSubmissionRow(a, courseOf(a))), opts);
+    this.ensureActive(gen, signal); // before the write
+    const res = await this.withToken(table.upsert(rows.map((a) => toSubmissionRow(a, courseOf(a))), opts));
     this.ensureActive(gen, signal);
     if (!res.error) {
+      this.ensureActive(gen, signal); // before the ack
       await this.deps.store.attemptsAck(rows.map((a) => a.attemptId));
       return;
     }
@@ -346,13 +374,17 @@ export class OfflineSync {
     if (res.status < 400 || res.status >= 500) throw new TransientError(res.error.message);
     // A 4xx for the batch: find and park the bad rows one by one so they never block the rest.
     for (const a of rows) {
+      this.ensureActive(gen, signal); // before the write
+      const one = await this.withToken(table.upsert([toSubmissionRow(a, courseOf(a))], opts));
       this.ensureActive(gen, signal);
-      const one = await table.upsert([toSubmissionRow(a, courseOf(a))], opts);
-      this.ensureActive(gen, signal);
-      if (!one.error) await this.deps.store.attemptsAck([a.attemptId]);
-      else if (one.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');
-      else if (one.status >= 400 && one.status < 500) await this.deps.store.attemptsPark(a.attemptId, one.error.code ?? `HTTP_${one.status}`);
-      else throw new TransientError(one.error.message);
+      if (!one.error) {
+        this.ensureActive(gen, signal); // before the ack
+        await this.deps.store.attemptsAck([a.attemptId]);
+      } else if (one.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');
+      else if (one.status >= 400 && one.status < 500) {
+        this.ensureActive(gen, signal); // before the park
+        await this.deps.store.attemptsPark(a.attemptId, one.error.code ?? `HTTP_${one.status}`);
+      } else throw new TransientError(one.error.message);
     }
   }
 
@@ -360,20 +392,32 @@ export class OfflineSync {
     type Res = { accepted: string[]; duplicates: string[]; rejected: Array<{ id: string; error: string }> };
     let res: Res;
     try {
-      res = await this.deps.broker<Res>('submit-assessment-attempts', { attempts: rows.map(toAssessmentAttempt) });
+      this.ensureActive(gen, signal); // before the write
+      res = await this.deps.broker<Res>('submit-assessment-attempts', { attempts: rows.map(toAssessmentAttempt) }, this.boundAuth?.accessToken);
       this.ensureActive(gen, signal);
     } catch (e) {
       if (e instanceof SyncAuthError) throw e;
       const s = statusOf(e);
-      if (s >= 400 && s < 500 && s !== 401 && s !== 408 && s !== 429) {
-        for (const a of rows) await this.deps.store.attemptsPark(a.attemptId, codeOf(e));
+      // Park only definitive validation failures. Auth (401), forbidden (403), timeout
+      // (408) and rate-limit (429) are not proof the work is invalid — retry with backoff.
+      if (s >= 400 && s < 500 && s !== 401 && s !== 403 && s !== 408 && s !== 429) {
+        for (const a of rows) {
+          this.ensureActive(gen, signal); // before the park
+          await this.deps.store.attemptsPark(a.attemptId, codeOf(e));
+        }
         return;
       }
       classify(e);
     }
     const done = [...res.accepted, ...res.duplicates];
-    if (done.length) await this.deps.store.attemptsAck(done);
-    for (const r of res.rejected) await this.deps.store.attemptsPark(r.id, r.error);
+    if (done.length) {
+      this.ensureActive(gen, signal); // before the ack
+      await this.deps.store.attemptsAck(done);
+    }
+    for (const r of res.rejected) {
+      this.ensureActive(gen, signal); // before the park
+      await this.deps.store.attemptsPark(r.id, r.error);
+    }
   }
 
   private async pushActivity(gen: number, signal: AbortSignal) {
@@ -383,7 +427,8 @@ export class OfflineSync {
       if (!batch) return;
       let target: { uploadUrl: string };
       try {
-        target = await this.deps.broker('activity-upload-url', { batchId: batch.batchId, sizeBytes: batch.sizeBytes, sha256: batch.sha256 });
+        this.ensureActive(gen, signal);
+        target = await this.deps.broker('activity-upload-url', { batchId: batch.batchId, sizeBytes: batch.sizeBytes, sha256: batch.sha256 }, this.boundAuth?.accessToken);
         this.ensureActive(gen, signal);
       } catch (e) {
         if (e instanceof SyncAuthError) throw e;
@@ -403,6 +448,7 @@ export class OfflineSync {
         throw new TransientError(`NETWORK: ${e instanceof Error ? e.message : String(e)}`);
       }
       if (!put.ok) throw new TransientError(`UPLOAD_FAILED: HTTP ${put.status}`);
+      this.ensureActive(gen, signal); // before the ack
       await this.deps.store.activityAckBatch(batch.batchId);
     }
   }
@@ -419,10 +465,13 @@ export class OfflineSync {
     }
     this.set({ updatesAvailable: large });
     // Released feedback on the student's own submissions (RLS limits rows to them).
-    const fb = await this.deps.sb
-      .from('feedback')
-      .select('submission_id,body,score_override,created_at,submissions!inner(question_id,pack_id)')
-      .eq('released', true);
+    this.ensureActive(gen, signal);
+    const fb = await this.withToken(
+      this.deps.sb
+        .from('feedback')
+        .select('submission_id,body,score_override,created_at,submissions!inner(question_id,pack_id)')
+        .eq('released', true),
+    );
     this.ensureActive(gen, signal);
     if (fb.error) {
       if (fb.status === 401) throw new SyncAuthError('NOT_SIGNED_IN');

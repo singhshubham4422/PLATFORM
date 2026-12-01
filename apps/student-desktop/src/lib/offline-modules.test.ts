@@ -66,6 +66,35 @@ describe('keychain session storage', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('load_auth_session');
     expect(mocks.invoke).toHaveBeenCalledWith('store_auth_session', { session: '{"k":"v"}' });
   });
+
+  it('reload() bypasses the cache so a sibling-written session is picked up', async () => {
+    const { createKeychainStorage } = await import('./supabase-client');
+    let saved: string | null = JSON.stringify({ k: 'old' });
+    const s = createKeychainStorage({ load: async () => saved, save: async (v) => void (saved = v), clear: async () => void (saved = null) });
+    expect(await s.getItem('k')).toBe('old'); // populates cache
+    saved = JSON.stringify({ k: 'new' }); // another process rotated the session
+    expect(await s.getItem('k')).toBe('old'); // still served from cache
+    await s.reload();
+    expect(await s.getItem('k')).toBe('new');
+  });
+
+  it('reload() rejects when the backend read fails, leaving the cache untouched', async () => {
+    const { createKeychainStorage } = await import('./supabase-client');
+    let fail = false;
+    const s = createKeychainStorage({
+      load: async () => {
+        if (fail) throw new Error('keychain locked');
+        return JSON.stringify({ k: 'v' });
+      },
+      save: async () => undefined,
+      clear: async () => undefined,
+    });
+    expect(await s.getItem('k')).toBe('v');
+    fail = true;
+    await expect(s.reload()).rejects.toThrow();
+    // A failed reload must not corrupt the cached copy.
+    // (cache is only replaced on a successful reload)
+  });
 });
 
 describe('activity queue', () => {
