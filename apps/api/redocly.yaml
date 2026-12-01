@@ -1,8 +1,0 @@
-extends:
-  - recommended
-rules:
-  no-server-example.com: off
-  operation-4xx-response: off
-  info-license: off
-  security-defined: off
-  operation-operationId: off

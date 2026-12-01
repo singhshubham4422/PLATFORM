@@ -9,11 +9,9 @@
 // submissions via clientOperationId). Drafts carry a revision and timestamp; the server refuses
 // an older draft, so offline state never overwrites newer server data.
 import type { LanguageId } from '@platform/language-config';
-import { ApiRequestError } from './api';
-import { postEvents, postSnapshots, pushDraft, submitCode } from './coding-api';
 import { OFFLINE_FIRST } from './offline-config';
 import { queueActivity } from './activity-queue';
-import { getLocalStore, migrateLegacyBrowserData, type OperationType, type StoreCounts, type StoredDraft } from './local-store';
+import { getLocalStore, migrateLegacyBrowserData, type StoreCounts, type StoredDraft } from './local-store';
 
 export interface ActivityEvent {
   id: string;
@@ -158,86 +156,4 @@ export function getLocalDraft(questionId: string, assignmentId: string | null, l
 
 export function outboxCounts(): OutboxCounts {
   return counts;
-}
-
-// ---------- sync ----------
-/** 4xx (except auth/timeout/rate-limit) means the server will never accept the payload. */
-const isPermanent = (e: unknown) => e instanceof ApiRequestError && e.status >= 400 && e.status < 500 && ![401, 408, 409, 429].includes(e.status);
-const isAuthFailure = (e: unknown) => e instanceof ApiRequestError && e.status === 401;
-const codeOf = (e: unknown) => (e instanceof ApiRequestError ? `HTTP_${e.status}` : 'NETWORK');
-
-let flushing: Promise<void> | null = null;
-
-/**
- * Push everything that is due. Safe to call repeatedly. Items are removed only after the server
- * acknowledged them; transient failures back off (with jitter), permanent ones are parked and
- * shown in Settings, and an expired session pauses sync until the student signs in again.
- */
-export function flushOutbox(): Promise<void> {
-  if (flushing) return flushing;
-  flushing = (async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    await flushLocalWrites();
-    const store = getLocalStore();
-
-    // 1. Submissions, one at a time (server de-duplicates by clientOperationId).
-    for (const item of await store.due('SUBMISSION', 20)) {
-      const sub = JSON.parse(item.payloadJson) as QueuedSubmission;
-      try {
-        await submitCode(sub);
-        await store.ack([item.operationId]);
-        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('lp-submission-synced', { detail: sub }));
-      } catch (e) {
-        if (isAuthFailure(e)) return;
-        await store.fail(item.operationId, codeOf(e), isPermanent(e));
-        if (!isPermanent(e)) return; // network/server trouble: retry later
-      }
-    }
-
-    // 2. Drafts: mark synced only for the exact revision that was uploaded.
-    for (const d of [...drafts.values()].filter((x) => !x.synced)) {
-      try {
-        await pushDraft({ questionId: d.questionId, assignmentId: d.assignmentId, language: d.language, content: d.content, clientUpdatedAt: d.updatedAt });
-        await store.markDraftSynced(d.questionId, d.assignmentId, d.language, d.revision);
-        const cur = drafts.get(draftKey(d));
-        if (cur && cur.revision === d.revision) drafts.set(draftKey(d), { ...cur, synced: true });
-      } catch (e) {
-        if (isAuthFailure(e) || !isPermanent(e)) return;
-      }
-    }
-
-    // 3. Code history and activity in bounded batches.
-    for (const [type, send, size] of [
-      ['SNAPSHOT', postSnapshots, 100],
-      ['EVENT', postEvents, 250],
-    ] as Array<[OperationType, (b: unknown[]) => Promise<unknown>, number]>) {
-      for (;;) {
-        const batch = await store.due(type, size);
-        if (!batch.length) break;
-        try {
-          await send(batch.map((b) => JSON.parse(b.payloadJson)));
-          await store.ack(batch.map((b) => b.operationId));
-        } catch (e) {
-          if (isAuthFailure(e)) return;
-          for (const b of batch) await store.fail(b.operationId, codeOf(e), isPermanent(e));
-          if (!isPermanent(e)) return;
-        }
-      }
-    }
-  })().finally(async () => {
-    flushing = null;
-    await refreshCounts().catch(() => undefined);
-  });
-  return flushing;
-}
-
-export function startBackgroundSync(intervalMs = 15_000): () => void {
-  const tick = () => void flushOutbox().catch(() => undefined);
-  const id = window.setInterval(tick, intervalMs);
-  window.addEventListener('online', tick);
-  tick();
-  return () => {
-    window.clearInterval(id);
-    window.removeEventListener('online', tick);
-  };
 }

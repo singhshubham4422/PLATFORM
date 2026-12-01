@@ -32,16 +32,6 @@ jobs:
     env:
       CI: true
       NODE_ENV: test
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/platform_test
-      DATABASE_SSL: "false"
-      JWT_SECRET: ci-only-secret-change-before-any-deployment-000001
-      COOKIE_SECRET: ci-only-cookie-secret-change-before-any-deployment-000002
-      CORS_ORIGIN: http://localhost:3000
-      EMAIL_PROVIDER: dev-outbox
-      ENABLE_DEV_OUTBOX: "true"
-      STORAGE_PROVIDER: local
-      STORAGE_LOCAL_DIR: .local/ci-storage
-      FORCE_RESEED_PASSWORDS: "true"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -83,10 +73,6 @@ jobs:
         run: pnpm typecheck
       - name: Unit tests
         run: pnpm test
-      - name: Migrate and seed PostgreSQL
-        run: pnpm db:migrate && pnpm db:seed:dev
-      - name: PostgreSQL integration and RLS tests
-        run: pnpm --filter @platform/api test:integration
       - name: Edge sync check
         run: pnpm check:edge-sync
       - name: Supabase RLS and auth-hook tests
@@ -116,82 +102,3 @@ jobs:
           cargo audit --file apps/student-desktop/Cargo.lock --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0459
       - name: Dependency audit
         run: pnpm audit --audit-level high
-
-  browser-e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: checks
-    services:
-      postgres:
-        image: postgres:16.2
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: platform_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d platform_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      NODE_ENV: test
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/platform_test
-      DATABASE_SSL: "false"
-      JWT_SECRET: ci-only-secret-change-before-any-deployment-000001
-      COOKIE_SECRET: ci-only-cookie-secret-change-before-any-deployment-000002
-      CORS_ORIGIN: http://localhost:3000,http://localhost:3100,http://127.0.0.1:3100
-      EMAIL_PROVIDER: dev-outbox
-      ENABLE_DEV_OUTBOX: "true"
-      STORAGE_PROVIDER: local
-      STORAGE_LOCAL_DIR: .local/e2e-storage
-      FORCE_RESEED_PASSWORDS: "true"
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
-        with:
-          version: 12.18.0
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 24
-          cache: pnpm
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            apps/student-desktop/target/
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('apps/student-desktop/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-ci-
-      - name: Security, leak and commit checks
-        env:
-          CI_EVENT_NAME: ${{ github.event_name }}
-          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CI_COMMIT_BASE_SHA: ${{ github.event.before }}
-          CI_COMMIT_HEAD_SHA: ${{ github.sha }}
-        run: node scripts/ci-security-checks.mjs
-      - run: pnpm install --frozen-lockfile
-      - name: Prepare isolated E2E database
-        run: pnpm db:migrate && pnpm db:seed:dev
-      - name: Start API
-        run: |
-          pnpm dev:api > /tmp/platform-api.log 2>&1 &
-          for attempt in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:3001/health >/dev/null; then exit 0; fi
-            sleep 2
-          done
-          cat /tmp/platform-api.log
-          exit 1
-      - run: pnpm --filter @platform/web exec playwright install --with-deps chromium
-      - name: Existing web browser acceptance suite
-        run: pnpm test:e2e
-        env:
-          CI: true
-          NODE_ENV: test

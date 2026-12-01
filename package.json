@@ -2,18 +2,14 @@
   "name": "platform",
   "version": "1.0.0-alpha.1",
   "private": true,
-  "description": "PLATFORM: unified engineering-college learning, assessment and programming platform (API, web consoles, student desktop).",
+  "description": "PLATFORM: unified engineering-college learning, assessment and programming platform (dashboard, student desktop).",
   "packageManager": "pnpm@12.18.0",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @platform/api --filter @platform/web dev",
-    "dev:api": "pnpm --filter @platform/api dev",
-    "dev:web": "pnpm --filter @platform/web dev",
     "dev:desktop": "pnpm --filter @platform/student-desktop dev",
     "dev:desktop:tauri": "pnpm --filter @platform/student-desktop tauri dev",
-    "dev:judge": "pnpm --filter @platform/api judge:worker",
     "dev:infra": "node scripts/local-postgres.mjs start",
     "dev:infra:stop": "node scripts/local-postgres.mjs stop",
     "dev:infra:docker": "pnpm infra:up",
@@ -21,19 +17,13 @@
     "infra:down": "docker compose -f infra/docker/docker-compose.yml down",
     "judge:up": "docker compose --env-file infra/judge/judge0.env -f infra/judge/docker-compose.yml up -d --wait",
     "judge:down": "docker compose --env-file infra/judge/judge0.env -f infra/judge/docker-compose.yml down",
-    "test:judge0": "pnpm --filter @platform/api test:judge0",
     "test": "pnpm -r --workspace-concurrency=1 test",
-    "test:integration": "node scripts/local-postgres.mjs integration",
     "test:supabase": "node scripts/local-postgres.mjs supabase-test",
     "check:edge-sync": "node supabase/scripts/sync-pack-format.mjs --check",
-    "test:e2e": "pnpm --filter @platform/web e2e",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build",
     "check:rust": "cargo +stable check --manifest-path apps/student-desktop/Cargo.toml",
-    "db:migrate": "pnpm --filter @platform/api db:migrate",
-    "clean": "node scripts/clean.mjs",
-    "db:bootstrap": "pnpm --filter @platform/api db:bootstrap",
-    "db:seed:dev": "pnpm --filter @platform/api db:seed"
+    "clean": "node scripts/clean.mjs"
   }
 }

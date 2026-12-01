@@ -1,14 +1,13 @@
 #!/usr/bin/env node
-// Local, disposable PostgreSQL for development and integration tests.
+// Local, disposable PostgreSQL for development and Supabase integration tests.
 //
 // Uses the PostgreSQL binaries on PATH (pg_ctl, initdb, psql). Data lives in
 // .local/postgres (git-ignored). Never points at a remote or production server.
 //
-//   node scripts/local-postgres.mjs start        start (and initialise) the cluster, create dev + test DBs
-//   node scripts/local-postgres.mjs stop         stop the cluster
-//   node scripts/local-postgres.mjs status       show status
-//   node scripts/local-postgres.mjs ensure-test  start + recreate the test DB, migrate and seed it
-//   node scripts/local-postgres.mjs migrate-dev  migrate + seed the dev DB
+//   node scripts/local-postgres.mjs start         start (and initialise) the cluster
+//   node scripts/local-postgres.mjs stop          stop the cluster
+//   node scripts/local-postgres.mjs status        show status
+//   node scripts/local-postgres.mjs supabase-test start + apply migrations to a fresh DB, run @platform/supabase-tests
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -20,13 +19,7 @@ const dataDir = join(dataRoot, 'cluster');
 const logFile = join(dataRoot, 'server.log');
 export const PORT = Number(process.env.LOCAL_PG_PORT || 54330);
 const SUPERUSER = 'postgres';
-const APP_USER = 'platform';
-const APP_PASSWORD = 'platform_dev';
-export const DEV_DB = 'platform_dev';
-export const TEST_DB = 'platform_test';
 const SUPABASE_TEST_DB = 'platform_supabase_test';
-export const devUrl = `postgresql://${APP_USER}:${APP_PASSWORD}@127.0.0.1:${PORT}/${DEV_DB}`;
-export const testUrl = `postgresql://${APP_USER}:${APP_PASSWORD}@127.0.0.1:${PORT}/${TEST_DB}`;
 
 const isWin = process.platform === 'win32';
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit', ...opts });
@@ -82,27 +75,7 @@ function start() {
       run('pg_ctl', args, { stdio: 'ignore' });
     }
   }
-  ensureRoleAndDb(DEV_DB);
-  console.log(`PostgreSQL ready on 127.0.0.1:${PORT}\n  dev:  ${devUrl}\n  test: ${testUrl}`);
-}
-
-function ensureRoleAndDb(db) {
-  const hasRole = psql(`SELECT 1 FROM pg_roles WHERE rolname='${APP_USER}'`);
-  if (!hasRole) {
-    psql(`CREATE ROLE ${APP_USER} LOGIN PASSWORD '${APP_PASSWORD}' NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS`);
-  }
-  // Owner/migrator mirrors Supabase's postgres role (BYPASSRLS); API requests run as platform_app.
-  psql(`ALTER ROLE ${APP_USER} BYPASSRLS`);
-  const hasDb = psql(`SELECT 1 FROM pg_database WHERE datname='${db}'`);
-  if (!hasDb) psql(`CREATE DATABASE ${db} OWNER ${APP_USER}`);
-}
-
-function apiScript(script, url) {
-  run(isWin ? 'pnpm.cmd' : 'pnpm', ['--filter', '@platform/api', script], {
-    cwd: root,
-    shell: isWin,
-    env: { ...process.env, DATABASE_URL: url, DATABASE_SSL: 'false', NODE_ENV: 'test', ALLOW_DEV_SEED: 'true' },
-  });
+  console.log(`PostgreSQL ready on 127.0.0.1:${PORT}`);
 }
 
 const cmd = process.argv[2] || 'status';
@@ -116,24 +89,6 @@ switch (cmd) {
   case 'status':
     console.log(isRunning() ? `running on port ${PORT}` : 'stopped');
     break;
-  case 'ensure-test': {
-    start();
-    psql(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
-    ensureRoleAndDb(TEST_DB);
-    apiScript('db:migrate', testUrl);
-    apiScript('db:seed', testUrl);
-    console.log(`Test database ready: ${testUrl}`);
-    break;
-  }
-  case 'integration': {
-    start();
-    psql(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
-    ensureRoleAndDb(TEST_DB);
-    apiScript('db:migrate', testUrl);
-    apiScript('db:seed', testUrl);
-    apiScript('test:integration', testUrl);
-    break;
-  }
   case 'supabase-test': {
     start();
     if (psql(`SELECT 1 FROM pg_database WHERE datname='${SUPABASE_TEST_DB}'`)) {
@@ -152,11 +107,6 @@ switch (cmd) {
     }
     break;
   }
-  case 'migrate-dev':
-    start();
-    apiScript('db:migrate', devUrl);
-    apiScript('db:seed', devUrl);
-    break;
   default:
     console.error(`Unknown command: ${cmd}`);
     process.exit(1);
