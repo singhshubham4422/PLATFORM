@@ -7,11 +7,32 @@ import { offlineConfig } from './offline-config';
 
 type Bag = Record<string, string>;
 
+export class KeychainStorageError extends Error {
+  constructor(message: string, public readonly cause?: unknown) {
+    super(message);
+    this.name = 'KeychainStorageError';
+  }
+}
+
+async function withRetries<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (i < retries) await new Promise((r) => setTimeout(r, 25 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 /** supabase-js storage adapter: all keys live in one keychain entry as a small JSON object. */
 export function createKeychainStorage(backend?: {
   load: () => Promise<string | null>;
   save: (value: string) => Promise<void>;
   clear: () => Promise<void>;
+  onError?: (err: KeychainStorageError) => void;
 }): SupportedStorage {
   const io =
     backend ??
@@ -38,19 +59,44 @@ export function createKeychainStorage(backend?: {
   };
   const read = async (): Promise<Bag> => {
     if (cache) return cache;
+    let raw: string | null;
     try {
-      const raw = await io.load();
-      const parsed: unknown = raw ? JSON.parse(raw) : {};
-      cache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Bag) : {};
-    } catch {
-      cache = {}; // an old-format or unreadable entry is treated as signed out
+      raw = await withRetries(() => io.load());
+    } catch (e) {
+      const err = new KeychainStorageError('Could not read secure credential storage.', e);
+      backend?.onError?.(err);
+      throw err;
     }
+    if (!raw) {
+      cache = {};
+      return cache;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      const err = new KeychainStorageError('Stored credential entry is unreadable or corrupt.', e);
+      backend?.onError?.(err);
+      throw err;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const err = new KeychainStorageError('Stored credential entry has invalid structure.');
+      backend?.onError?.(err);
+      throw err;
+    }
+    cache = parsed as Bag;
     return cache;
   };
   const write = async (bag: Bag) => {
+    try {
+      if (Object.keys(bag).length === 0) await withRetries(() => io.clear());
+      else await withRetries(() => io.save(JSON.stringify(bag)));
+    } catch (e) {
+      const err = new KeychainStorageError('Could not save session to secure credential storage.', e);
+      backend?.onError?.(err);
+      throw err;
+    }
     cache = bag;
-    if (Object.keys(bag).length === 0) await io.clear();
-    else await io.save(JSON.stringify(bag));
   };
   return {
     getItem: (key) => serialize(async () => (await read())[key] ?? null),

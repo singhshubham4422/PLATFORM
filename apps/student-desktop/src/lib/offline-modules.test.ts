@@ -26,10 +26,35 @@ describe('keychain session storage', () => {
     expect(saved).toBeNull();
   });
 
-  it('treats an unreadable entry as signed out', async () => {
-    const { createKeychainStorage } = await import('./supabase-client');
-    const s = createKeychainStorage({ load: async () => 'not json', save: async () => undefined, clear: async () => undefined });
-    expect(await s.getItem('k')).toBeNull();
+  it('throws KeychainStorageError on unreadable entry and never overwrites it on subsequent writes', async () => {
+    const { createKeychainStorage, KeychainStorageError } = await import('./supabase-client');
+    const save = vi.fn(async () => undefined);
+    const onError = vi.fn();
+    const s = createKeychainStorage({ load: async () => 'not json', save, clear: async () => undefined, onError });
+    await expect(s.getItem('k')).rejects.toBeInstanceOf(KeychainStorageError);
+    await expect(s.setItem('k', 'new')).rejects.toBeInstanceOf(KeychainStorageError);
+    expect(save).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalled();
+  });
+
+  it('retries transient load/save errors and does not mutate cache if save fails', async () => {
+    const { createKeychainStorage, KeychainStorageError } = await import('./supabase-client');
+    let attempts = 0;
+    let saved = JSON.stringify({ k: 'old' });
+    const s = createKeychainStorage({
+      load: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('busy');
+        return saved;
+      },
+      save: async () => {
+        throw new Error('locked');
+      },
+      clear: async () => undefined,
+    });
+    expect(await s.getItem('k')).toBe('old');
+    await expect(s.setItem('k', 'rotated')).rejects.toBeInstanceOf(KeychainStorageError);
+    expect(await s.getItem('k')).toBe('old');
   });
 
   it('uses the keychain commands inside Tauri, never localStorage', async () => {

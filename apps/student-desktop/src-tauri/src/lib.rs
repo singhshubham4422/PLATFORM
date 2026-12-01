@@ -281,12 +281,73 @@ fn store_import_legacy(
     with_conn(&state, |c| store::import_legacy(c, &uid, &export))
 }
 
+struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+#[cfg(windows)]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+fn acquire_single_instance(app_data_dir: &std::path::Path) -> Result<SingleInstanceGuard, String> {
+    #[cfg(windows)]
+    {
+        let _ = app_data_dir;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\com.platform.student.single-instance\0"
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err("Failed to create single-instance mutex".into());
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return Err("PLATFORM Student is already running.".into());
+        }
+        Ok(SingleInstanceGuard { handle })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = app_data_dir.join(".instance.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed to open instance lock: {e}"))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err("PLATFORM Student is already running.".into());
+        }
+        Ok(SingleInstanceGuard { _file: file })
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let instance_guard = acquire_single_instance(&dir)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
+            app.manage(instance_guard);
             let conn = store::open(&dir.join("platform.db"))
                 .map_err(|e| format!("cannot open local database: {e}"))?;
             app.manage(Store(Mutex::new(conn)));
@@ -671,13 +732,60 @@ const CREDENTIAL_SERVICE: &str = "com.platform.student";
 #[cfg(target_os = "windows")]
 const CREDENTIAL_USER: &str = "auth-session";
 
-#[cfg(target_os = "windows")]
 const CREDENTIAL_CHUNK_CHARS: usize = 900;
 
-#[cfg(target_os = "windows")]
 static KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KvError {
+    NoEntry,
+    Other(String),
+}
+
+trait KvBackend {
+    fn get(&self, key: &str) -> Result<String, KvError>;
+    fn set(&self, key: &str, val: &str) -> Result<(), String>;
+    fn delete(&self, key: &str) -> Result<(), KvError>;
+}
+
 #[cfg(target_os = "windows")]
+struct WindowsKeyringBackend<'a> {
+    service: &'a str,
+}
+
+#[cfg(target_os = "windows")]
+impl KvBackend for WindowsKeyringBackend<'_> {
+    fn get(&self, key: &str) -> Result<String, KvError> {
+        let entry = keyring::Entry::new(self.service, key)
+            .map_err(|e| KvError::Other(format!("Windows Credential Manager unavailable: {e}")))?;
+        match entry.get_password() {
+            Ok(v) => Ok(v),
+            Err(keyring::Error::NoEntry) => Err(KvError::NoEntry),
+            Err(e) => Err(KvError::Other(format!(
+                "Could not read secure credentials: {e}"
+            ))),
+        }
+    }
+    fn set(&self, key: &str, val: &str) -> Result<(), String> {
+        let entry = keyring::Entry::new(self.service, key)
+            .map_err(|e| format!("Windows Credential Manager unavailable: {e}"))?;
+        entry
+            .set_password(val)
+            .map_err(|e| format!("Could not store credentials securely: {e}"))
+    }
+    fn delete(&self, key: &str) -> Result<(), KvError> {
+        let entry = keyring::Entry::new(self.service, key)
+            .map_err(|e| KvError::Other(format!("Windows Credential Manager unavailable: {e}")))?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Err(KvError::NoEntry),
+            Err(e) => Err(KvError::Other(format!(
+                "Could not remove secure credentials: {e}"
+            ))),
+        }
+    }
+}
+
 fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     let rest = val.strip_prefix("v2:")?;
     let (gen_str, count_str) = rest.split_once(':')?;
@@ -686,45 +794,58 @@ fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     Some((generation, count))
 }
 
-#[cfg(target_os = "windows")]
-fn cleanup_old_chunks(service: &str, user: &str, old_header: Option<&str>) {
+fn parse_v3_header(val: &str) -> Option<(u64, usize, usize, &str)> {
+    let rest = val.strip_prefix("v3:")?;
+    let mut parts = rest.splitn(4, ':');
+    let generation = parts.next()?.parse::<u64>().ok()?;
+    let count = parts.next()?.parse::<usize>().ok()?;
+    let byte_len = parts.next()?.parse::<usize>().ok()?;
+    let checksum = parts.next()?;
+    if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((generation, count, byte_len, checksum))
+}
+
+fn cleanup_old_chunks_with(backend: &dyn KvBackend, user: &str, old_header: Option<&str>) {
     let Some(header) = old_header else {
         return;
     };
-    if let Some((old_gen, old_count)) = parse_v2_header(header) {
+    if let Some((old_gen, old_count, _, _)) = parse_v3_header(header) {
         for idx in 0..old_count {
-            if let Ok(part) = keyring::Entry::new(service, &format!("{user}:v2:{old_gen}:{idx}")) {
-                let _ = part.delete_credential();
-            }
+            let _ = backend.delete(&format!("{user}:v3:{old_gen}:{idx}"));
+        }
+    } else if let Some((old_gen, old_count)) = parse_v2_header(header) {
+        for idx in 0..old_count {
+            let _ = backend.delete(&format!("{user}:v2:{old_gen}:{idx}"));
         }
     } else if let Some(old_count) = header
         .strip_prefix("chunks:")
         .and_then(|n| n.parse::<usize>().ok())
     {
         for idx in 0..old_count {
-            if let Ok(part) = keyring::Entry::new(service, &format!("{user}:{idx}")) {
-                let _ = part.delete_credential();
-            }
+            let _ = backend.delete(&format!("{user}:{idx}"));
         }
     }
 }
 
-#[cfg(target_os = "windows")]
-fn store_session_in_keyring(service: &str, user: &str, session: &str) -> Result<(), String> {
+fn store_session_with(backend: &dyn KvBackend, user: &str, session: &str) -> Result<(), String> {
     // Windows Credential Manager caps CredentialBlobSize at 2560 bytes (1280 UTF-16 chars).
-    // Write new generation chunks BEFORE updating the header so a crash mid-write never loses
-    // the previous valid session.
-    let _guard = KEYRING_MUTEX
-        .lock()
-        .map_err(|_| "Credential store lock poisoned".to_string())?;
-    let header_entry = keyring::Entry::new(service, user)
-        .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-    let old_header = header_entry.get_password().ok();
-    let next_gen = old_header
+    // Only NoEntry may mean "no prior header"; any other read error aborts so we never overwrite live chunks.
+    let old_header = match backend.get(user) {
+        Ok(h) => Some(h),
+        Err(KvError::NoEntry) => None,
+        Err(KvError::Other(e)) => return Err(e),
+    };
+    let prev_gen = old_header
         .as_deref()
-        .and_then(parse_v2_header)
-        .map(|(g, _)| g.wrapping_add(1))
-        .unwrap_or(1);
+        .and_then(|h| {
+            parse_v3_header(h)
+                .map(|(g, _, _, _)| g)
+                .or_else(|| parse_v2_header(h).map(|(g, _)| g))
+        })
+        .unwrap_or(0);
+    let next_gen = prev_gen.wrapping_add(1).max(1);
 
     let chars: Vec<char> = session.chars().collect();
     let chunks: Vec<String> = if chars.is_empty() {
@@ -735,41 +856,84 @@ fn store_session_in_keyring(service: &str, user: &str, session: &str) -> Result<
             .map(|c| c.iter().collect())
             .collect()
     };
+    let checksum = attempts::sha256_hex(session.as_bytes());
+    let byte_len = session.len();
+
     for (idx, chunk) in chunks.iter().enumerate() {
-        let entry = keyring::Entry::new(service, &format!("{user}:v2:{next_gen}:{idx}"))
-            .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-        entry
-            .set_password(chunk)
-            .map_err(|error| format!("Could not store credentials securely: {error}"))?;
+        if let Err(e) = backend.set(&format!("{user}:v3:{next_gen}:{idx}"), chunk) {
+            for j in 0..=idx {
+                let _ = backend.delete(&format!("{user}:v3:{next_gen}:{j}"));
+            }
+            return Err(e);
+        }
     }
-    header_entry
-        .set_password(&format!("v2:{next_gen}:{}", chunks.len()))
-        .map_err(|error| format!("Could not store credentials securely: {error}"))?;
-    cleanup_old_chunks(service, user, old_header.as_deref());
+
+    // Read-back and verify length + checksum BEFORE updating the header.
+    let mut readback = String::with_capacity(byte_len);
+    for idx in 0..chunks.len() {
+        match backend.get(&format!("{user}:v3:{next_gen}:{idx}")) {
+            Ok(s) => readback.push_str(&s),
+            Err(e) => {
+                for j in 0..chunks.len() {
+                    let _ = backend.delete(&format!("{user}:v3:{next_gen}:{j}"));
+                }
+                return Err(match e {
+                    KvError::NoEntry => "KEYCHAIN_VERIFY_FAILED: chunk missing on read-back".into(),
+                    KvError::Other(msg) => msg,
+                });
+            }
+        }
+    }
+    if readback.len() != byte_len || attempts::sha256_hex(readback.as_bytes()) != checksum {
+        for j in 0..chunks.len() {
+            let _ = backend.delete(&format!("{user}:v3:{next_gen}:{j}"));
+        }
+        return Err("KEYCHAIN_VERIFY_FAILED: checksum mismatch on read-back".into());
+    }
+
+    backend.set(
+        user,
+        &format!("v3:{next_gen}:{}:{byte_len}:{checksum}", chunks.len()),
+    )?;
+    cleanup_old_chunks_with(backend, user, old_header.as_deref());
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>, String> {
-    let _guard = KEYRING_MUTEX
-        .lock()
-        .map_err(|_| "Credential store lock poisoned".to_string())?;
-    let entry = keyring::Entry::new(service, user)
-        .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-    let val = match entry.get_password() {
+fn load_session_with(backend: &dyn KvBackend, user: &str) -> Result<Option<String>, String> {
+    let val = match backend.get(user) {
         Ok(session) => session,
-        Err(keyring::Error::NoEntry) => return Ok(None),
-        Err(error) => return Err(format!("Could not read secure credentials: {error}")),
+        Err(KvError::NoEntry) => return Ok(None),
+        Err(KvError::Other(e)) => return Err(e),
     };
+    if let Some((generation, count, byte_len, checksum)) = parse_v3_header(&val) {
+        let mut out = String::with_capacity(byte_len);
+        for idx in 0..count {
+            match backend.get(&format!("{user}:v3:{generation}:{idx}")) {
+                Ok(s) => out.push_str(&s),
+                Err(KvError::NoEntry) => {
+                    return Err(format!(
+                        "KEYCHAIN_INCOMPLETE: missing v3 chunk {idx} of {count}"
+                    ));
+                }
+                Err(KvError::Other(e)) => return Err(e),
+            }
+        }
+        if out.len() != byte_len || attempts::sha256_hex(out.as_bytes()) != checksum {
+            return Err("KEYCHAIN_CORRUPT: session checksum mismatch".into());
+        }
+        return Ok(Some(out));
+    }
     if let Some((generation, count)) = parse_v2_header(&val) {
         let mut out = String::new();
         for idx in 0..count {
-            let part = keyring::Entry::new(service, &format!("{user}:v2:{generation}:{idx}"))
-                .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-            match part.get_password() {
+            match backend.get(&format!("{user}:v2:{generation}:{idx}")) {
                 Ok(s) => out.push_str(&s),
-                Err(keyring::Error::NoEntry) => return Ok(None),
-                Err(error) => return Err(format!("Could not read secure credentials: {error}")),
+                Err(KvError::NoEntry) => {
+                    return Err(format!(
+                        "KEYCHAIN_INCOMPLETE: missing v2 chunk {idx} of {count}"
+                    ));
+                }
+                Err(KvError::Other(e)) => return Err(e),
             }
         }
         return Ok(Some(out));
@@ -779,18 +943,50 @@ fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>
     };
     let count: usize = count_str
         .parse()
-        .map_err(|_| "Corrupt secure credential header".to_string())?;
+        .map_err(|_| "KEYCHAIN_CORRUPT: invalid legacy chunk header".to_string())?;
     let mut out = String::new();
     for idx in 0..count {
-        let part = keyring::Entry::new(service, &format!("{user}:{idx}"))
-            .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-        match part.get_password() {
+        match backend.get(&format!("{user}:{idx}")) {
             Ok(s) => out.push_str(&s),
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(format!("Could not read secure credentials: {error}")),
+            Err(KvError::NoEntry) => {
+                return Err(format!(
+                    "KEYCHAIN_INCOMPLETE: missing legacy chunk {idx} of {count}"
+                ));
+            }
+            Err(KvError::Other(e)) => return Err(e),
         }
     }
     Ok(Some(out))
+}
+
+fn delete_session_with(backend: &dyn KvBackend, user: &str) -> Result<(), String> {
+    let existing = match backend.get(user) {
+        Ok(h) => Some(h),
+        Err(KvError::NoEntry) => None,
+        Err(KvError::Other(e)) => return Err(e),
+    };
+    match backend.delete(user) {
+        Ok(()) | Err(KvError::NoEntry) => {}
+        Err(KvError::Other(e)) => return Err(e),
+    }
+    cleanup_old_chunks_with(backend, user, existing.as_deref());
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn store_session_in_keyring(service: &str, user: &str, session: &str) -> Result<(), String> {
+    let _guard = KEYRING_MUTEX
+        .lock()
+        .map_err(|_| "Credential store lock poisoned".to_string())?;
+    store_session_with(&WindowsKeyringBackend { service }, user, session)
+}
+
+#[cfg(target_os = "windows")]
+fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>, String> {
+    let _guard = KEYRING_MUTEX
+        .lock()
+        .map_err(|_| "Credential store lock poisoned".to_string())?;
+    load_session_with(&WindowsKeyringBackend { service }, user)
 }
 
 #[cfg(target_os = "windows")]
@@ -798,15 +994,7 @@ fn delete_session_from_keyring(service: &str, user: &str) -> Result<(), String> 
     let _guard = KEYRING_MUTEX
         .lock()
         .map_err(|_| "Credential store lock poisoned".to_string())?;
-    let entry = keyring::Entry::new(service, user)
-        .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-    let existing = entry.get_password().ok();
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => return Err(format!("Could not remove secure credentials: {error}")),
-    }
-    cleanup_old_chunks(service, user, existing.as_deref());
-    Ok(())
+    delete_session_with(&WindowsKeyringBackend { service }, user)
 }
 
 #[tauri::command]
@@ -849,6 +1037,143 @@ fn delete_auth_session() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    struct MockKv {
+        map: StdMutex<HashMap<String, String>>,
+        fail_get_on: StdMutex<Option<(String, KvError)>>,
+        fail_set_on: StdMutex<Option<String>>,
+    }
+
+    impl MockKv {
+        fn new() -> Self {
+            Self {
+                map: StdMutex::new(HashMap::new()),
+                fail_get_on: StdMutex::new(None),
+                fail_set_on: StdMutex::new(None),
+            }
+        }
+    }
+
+    impl KvBackend for MockKv {
+        fn get(&self, key: &str) -> Result<String, KvError> {
+            if let Some((target, err)) = self.fail_get_on.lock().unwrap().clone()
+                && key == target
+            {
+                return Err(err);
+            }
+            self.map
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or(KvError::NoEntry)
+        }
+        fn set(&self, key: &str, val: &str) -> Result<(), String> {
+            if let Some(target) = self.fail_set_on.lock().unwrap().clone()
+                && key == target
+            {
+                return Err(format!("injected write failure on {key}"));
+            }
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), val.to_string());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), KvError> {
+            self.map
+                .lock()
+                .unwrap()
+                .remove(key)
+                .map(|_| ())
+                .ok_or(KvError::NoEntry)
+        }
+    }
+
+    #[test]
+    fn v3_roundtrips_long_tokens_and_cleans_up_old_generation_chunks() {
+        let kv = MockKv::new();
+        let long_a = "A".repeat(3100);
+        let long_b = "B".repeat(2900);
+        store_session_with(&kv, "auth", &long_a).unwrap();
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some(long_a));
+        assert!(kv.map.lock().unwrap().contains_key("auth:v3:1:0"));
+        assert!(kv.map.lock().unwrap().contains_key("auth:v3:1:3"));
+
+        store_session_with(&kv, "auth", &long_b).unwrap();
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some(long_b));
+        // Gen 1 chunks must be cleaned up after gen 2 succeeds.
+        assert!(!kv.map.lock().unwrap().contains_key("auth:v3:1:0"));
+        assert!(kv.map.lock().unwrap().contains_key("auth:v3:2:0"));
+
+        delete_session_with(&kv, "auth").unwrap();
+        assert!(kv.map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_formats_v0_v1_v2_load_and_missing_chunk_is_error_not_none() {
+        let kv = MockKv::new();
+        // v0 raw JSON
+        kv.set("auth", "{\"v\":0}").unwrap();
+        assert_eq!(
+            load_session_with(&kv, "auth").unwrap(),
+            Some("{\"v\":0}".into())
+        );
+
+        // v1 chunks:<n>
+        kv.set("auth", "chunks:2").unwrap();
+        kv.set("auth:0", "hel").unwrap();
+        kv.set("auth:1", "lo").unwrap();
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some("hello".into()));
+
+        // v2:<gen>:<count>
+        kv.set("auth", "v2:5:2").unwrap();
+        kv.set("auth:v2:5:0", "foo").unwrap();
+        kv.set("auth:v2:5:1", "bar").unwrap();
+        assert_eq!(
+            load_session_with(&kv, "auth").unwrap(),
+            Some("foobar".into())
+        );
+
+        // Missing chunk MUST return Err, never Ok(None) (silent logout).
+        kv.delete("auth:v2:5:1").unwrap();
+        let err = load_session_with(&kv, "auth").unwrap_err();
+        assert!(err.contains("KEYCHAIN_INCOMPLETE"), "got {err}");
+    }
+
+    #[test]
+    fn locked_keychain_and_write_crashes_preserve_previous_generation() {
+        let kv = MockKv::new();
+        let gen1 = "G1-".repeat(500);
+        store_session_with(&kv, "auth", &gen1).unwrap();
+
+        // Locked keychain on header read must NOT overwrite gen 1!
+        *kv.fail_get_on.lock().unwrap() =
+            Some(("auth".into(), KvError::Other("keychain locked".into())));
+        assert!(store_session_with(&kv, "auth", "G2").is_err());
+        *kv.fail_get_on.lock().unwrap() = None;
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some(gen1.clone()));
+
+        // Crash during chunk write must leave gen 1 intact and clean up partial gen 2.
+        *kv.fail_set_on.lock().unwrap() = Some("auth:v3:2:1".into());
+        assert!(store_session_with(&kv, "auth", &"G2-".repeat(500)).is_err());
+        *kv.fail_set_on.lock().unwrap() = None;
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some(gen1.clone()));
+        assert!(!kv.map.lock().unwrap().contains_key("auth:v3:2:0"));
+
+        // Crash during header write must leave gen 1 intact.
+        *kv.fail_set_on.lock().unwrap() = Some("auth".into());
+        assert!(store_session_with(&kv, "auth", "G2").is_err());
+        *kv.fail_set_on.lock().unwrap() = None;
+        assert_eq!(load_session_with(&kv, "auth").unwrap(), Some(gen1.clone()));
+
+        // Checksum corruption on load returns Err.
+        kv.set("auth:v3:1:0", &"X".repeat(900)).unwrap();
+        let err = load_session_with(&kv, "auth").unwrap_err();
+        assert!(err.contains("KEYCHAIN_CORRUPT"), "got {err}");
+    }
 
     #[test]
     fn non_windows_store_returns_explicit_error_and_windows_roundtrips_isolated_key() {
