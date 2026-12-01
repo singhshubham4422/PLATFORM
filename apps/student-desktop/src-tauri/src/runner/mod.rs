@@ -149,15 +149,16 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile
         .envs(
             rt.env
                 .iter()
-                .filter(|(k, _)| k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
+                .filter(|(k, _)| {
+                    compile || (k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
+                })
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-    // Zig's caches are only needed during compilation; never expose them to the student run step,
-    // and keep compile-time caches inside this run's disposable work directory.
+    // Keep Zig's local build cache isolated per compile, while preserving the persistent
+    // ZIG_GLOBAL_CACHE_DIR from rt.env for fast warm C/C++ compiles; never expose either
+    // cache directory to the student run step.
     if compile && rt.env.iter().any(|(k, _)| k.starts_with("ZIG_")) {
-        command
-            .env("ZIG_GLOBAL_CACHE_DIR", work.join("zig-global"))
-            .env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
+        command.env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
     }
     command
         .current_dir(work)

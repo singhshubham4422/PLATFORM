@@ -320,25 +320,33 @@ mod probe {
     }
 
     #[test]
-    fn compile_step_isolates_zig_caches_per_run() {
-        let mut rt = runtime("runner_probe.exe", &["cache-poison"]);
-        rt.compile = Some(vec![rt.run[0].clone(), "cache-poison".into()]);
-        rt.env = vec![("ZIG_GLOBAL_CACHE_DIR".into(), r"C:\shared\zig".into())];
+    fn compile_step_isolates_zig_local_cache_and_preserves_global_cache() {
+        let mut rt = runtime("runner_probe.exe", &["env"]);
+        rt.compile = Some(vec![rt.run[0].clone(), "env".into()]);
         let work = tempfile::tempdir().unwrap();
+        let global_cache = work.path().join("global-zig");
+        rt.env = vec![(
+            "ZIG_GLOBAL_CACHE_DIR".into(),
+            global_cache.to_string_lossy().into_owned(),
+        )];
 
         let exe = std::path::Path::new(&rt.path).join(if cfg!(windows) {
             "runner_probe.exe"
         } else {
             "runner_probe"
         });
-        for _ in 0..2 {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("cache-poison");
-            let run_dir = tempfile::tempdir_in(work.path()).unwrap();
-            minimal_env(&mut cmd, &rt, run_dir.path(), true);
-            let output = cmd.output().unwrap();
-            assert!(output.status.success());
-            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "clean");
-        }
+        let run1 = tempfile::tempdir_in(work.path()).unwrap();
+        let mut cmd1 = std::process::Command::new(&exe);
+        cmd1.arg("env");
+        minimal_env(&mut cmd1, &rt, run1.path(), true);
+        let out1 = String::from_utf8_lossy(&cmd1.output().unwrap().stdout).into_owned();
+        assert!(out1.contains(&format!(
+            "ZIG_GLOBAL_CACHE_DIR={}",
+            global_cache.to_string_lossy()
+        )));
+        assert!(out1.contains(&format!(
+            "ZIG_LOCAL_CACHE_DIR={}",
+            run1.path().join("zig-local").to_string_lossy()
+        )));
     }
 }
