@@ -301,10 +301,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-installers
-          find apps/student-desktop/target/release/bundle -maxdepth 2 -type f \
-            \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
-            -exec cp {} dist-installers/ \;
-          (cd dist-installers && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          # GitHub rewrites spaces in uploaded asset names to dots, so sanitise here to keep
+          # SHA256SUMS.txt verifiable verbatim after download.
+          while IFS= read -r file; do
+            base="$(basename "$file")"
+            cp "$file" "dist-installers/${base// /.}"
+          done < <(find apps/student-desktop/target/release/bundle -maxdepth 2 -type f \
+            \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \))
+          (cd dist-installers && sha256sum *.exe *.msi *.dmg *.AppImage *.deb *.rpm > SHA256SUMS.txt && cat SHA256SUMS.txt)
           ls -la dist-installers
           test -n "$(ls dist-installers)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -327,7 +331,10 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: installers
-        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: |
+          # The merged per-OS checksum files are stale copies; regenerate from the assets only.
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
