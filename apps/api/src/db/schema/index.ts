@@ -68,6 +68,7 @@ export const refreshSessions = pgTable('refresh_sessions', {
   ipAddress: text('ip_address'),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  replacedById: text('replaced_by_id'),
   deviceName: text('device_name'),
   clientType: text('client_type').notNull().default('WEB'),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),

@@ -22,6 +22,11 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
+// A replayed refresh token is only treated as a benign concurrent refresh when it was rotated
+// into a replacement very recently (e.g. two tabs refreshing together). Anything older, or any
+// token revoked by logout, is a replay and revokes the whole session family.
+const REFRESH_REUSE_GRACE_MS = 10_000;
+
 export async function authRoutes(app: FastifyInstance) {
   // POST /api/auth/login (legacy; disabled outside automated test suite)
   app.post('/api/auth/login', async (request, reply) => {
@@ -135,9 +140,14 @@ export async function authRoutes(app: FastifyInstance) {
 
     const tokenHash = hashRefreshToken(rawToken);
 
-    const { newAccessToken, newRawRefreshToken, refreshMaxAge } = await withScopedTx(
+    type RefreshOutcome =
+      | { kind: 'ok'; newAccessToken: string; newRawRefreshToken: string; refreshMaxAge: number }
+      | { kind: 'invalid' }
+      | { kind: 'replay' };
+
+    const outcome = await withScopedTx(
       { systemContext: 'AUTH' },
-      async (tx) => {
+      async (tx): Promise<RefreshOutcome> => {
         const sRes = await tx.query<{
           id: string;
           user_id: string;
@@ -145,23 +155,36 @@ export async function authRoutes(app: FastifyInstance) {
           expires_at: Date;
           client_type: string | null;
           device_name: string | null;
+          replaced_by_id: string | null;
         }>(
-          `SELECT id, user_id, revoked_at, expires_at, client_type, device_name
+          `SELECT id, user_id, revoked_at, expires_at, client_type, device_name, replaced_by_id
            FROM refresh_sessions WHERE token_hash = $1 FOR UPDATE`,
           [tokenHash],
         );
         const session = sRes.rows[0];
 
-        if (!session || session.revoked_at || new Date(session.expires_at) < new Date()) {
-          if (session?.revoked_at) {
-            await tx.query(`UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1`, [
-              session.user_id,
-            ]);
-          }
-          throw Errors.unauthorized('Refresh token is invalid or expired');
+        if (!session || new Date(session.expires_at) < new Date()) {
+          return { kind: 'invalid' };
         }
 
-        await tx.query(`UPDATE refresh_sessions SET revoked_at = NOW() WHERE id = $1`, [session.id]);
+        if (session.revoked_at) {
+          const ageMs = Date.now() - new Date(session.revoked_at).getTime();
+          const benignConcurrentRefresh =
+            session.replaced_by_id !== null && ageMs <= REFRESH_REUSE_GRACE_MS;
+          if (!benignConcurrentRefresh) {
+            // Genuine replay of an old token: revoke the whole family. We return (instead of
+            // throwing inside the transaction) so the revocation COMMITs before the 401, rather
+            // than being rolled back with the thrown error.
+            await tx.query(
+              `UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+              [session.user_id],
+            );
+            return { kind: 'replay' };
+          }
+          // Within the grace window of a rotation: a second tab refreshed with the token this
+          // session replaced. Issue a fresh session without revoking the family, so the two tabs
+          // do not sign each other out.
+        }
 
         const uRes = await tx.query<{
           id: string;
@@ -182,10 +205,10 @@ export async function authRoutes(app: FastifyInstance) {
         const user = uRes.rows[0];
 
         if (!user || user.status !== 'ACTIVE') {
-          throw Errors.unauthorized('User not found or inactive');
+          return { kind: 'invalid' };
         }
         if (user.org_status && user.org_status !== 'ACTIVE') {
-          throw Errors.unauthorized('Organization is suspended or inactive');
+          return { kind: 'invalid' };
         }
 
         const tokenPayload = {
@@ -204,12 +227,13 @@ export async function authRoutes(app: FastifyInstance) {
         const clientType = session.client_type === 'DESKTOP' ? 'DESKTOP' : 'WEB';
         const lifetimeDays = refreshLifetimeDays(clientType);
         const newExpiresAt = new Date(Date.now() + lifetimeDays * 86_400_000);
+        const newId = uuidv4();
 
         await tx.query(
           `INSERT INTO refresh_sessions (id, user_id, token_hash, user_agent, ip_address, expires_at, client_type, device_name, last_used_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
           [
-            uuidv4(),
+            newId,
             user.id,
             newTokenHash,
             request.headers['user-agent'] || null,
@@ -220,9 +244,28 @@ export async function authRoutes(app: FastifyInstance) {
           ],
         );
 
-        return { newAccessToken, newRawRefreshToken, refreshMaxAge: lifetimeDays * 86_400 };
+        if (!session.revoked_at) {
+          // Active token: revoke it and record where it rotated to, so a later reuse can be
+          // told apart from a logout revocation.
+          await tx.query(`UPDATE refresh_sessions SET revoked_at = NOW(), replaced_by_id = $2 WHERE id = $1`, [
+            session.id,
+            newId,
+          ]);
+        } else {
+          // Benign concurrent reuse: keep the original revocation time so the grace does not extend.
+          await tx.query(`UPDATE refresh_sessions SET last_used_at = NOW() WHERE id = $1`, [session.id]);
+        }
+
+        return { kind: 'ok', newAccessToken, newRawRefreshToken, refreshMaxAge: lifetimeDays * 86_400 };
       },
     );
+
+    if (outcome.kind !== 'ok') {
+      // For 'replay' the family revocation has already been committed inside the transaction.
+      throw Errors.unauthorized('Refresh token is invalid or expired');
+    }
+
+    const { newAccessToken, newRawRefreshToken, refreshMaxAge } = outcome;
 
     reply.setCookie('access_token', newAccessToken, {
       path: '/',

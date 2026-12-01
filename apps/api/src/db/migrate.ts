@@ -3,6 +3,7 @@ import pg from 'pg';
 import { getDatabaseUrl } from '../lib/env.js';
 import { applySecurityRlsAndPlatformContentMigration } from './migrations/002_security_rls_and_platform_content.js';
 import { applyUnifiedPlatformMigration } from './migrations/003_unified_platform.js';
+import { applyRefreshRotationChainMigration } from './migrations/004_refresh_rotation_chain.js';
 
 const { Pool } = pg;
 
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS refresh_sessions (
   ip_address TEXT,
   expires_at TIMESTAMPTZ NOT NULL,
   revoked_at TIMESTAMPTZ,
+  replaced_by_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -444,6 +446,7 @@ export async function runMigrations() {
     await pool.query(migrationSql);
     await applySecurityRlsAndPlatformContentMigration(pool);
     await applyUnifiedPlatformMigration(pool);
+    await applyRefreshRotationChainMigration(pool);
     console.log('Migrations completed successfully.');
   } finally {
     await pool.end();
