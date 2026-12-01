@@ -11,7 +11,7 @@ interface AuthContextValue {
   error: string | null;
   sending: boolean;
   verifying: boolean;
-  signIn(email: string): Promise<void>;
+  signIn(email: string): Promise<boolean>;
   verify(email: string, token: string): Promise<void>;
   signOut(): Promise<void>;
   clearMessages(): void;
@@ -57,16 +57,26 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
   }, [service]);
 
   const signIn = useCallback(
-    async (email: string) => {
+    async (email: string): Promise<boolean> => {
       setSending(true);
       setError(null);
       setMessage(null);
       try {
         await service.signInWithOtp(email);
-      } catch {
-        // Deliberately generic: an unknown address and a delivery problem look the same.
-      } finally {
         setMessage(GENERIC_OTP_MESSAGE);
+        return true;
+      } catch (err) {
+        const isConn =
+          (err instanceof Error && 'code' in err && (err as { code?: string }).code === 'CONNECTION_ERROR') ||
+          (err instanceof TypeError);
+        if (isConn) {
+          setError('Could not reach the sign-in service. Check your connection and try again.');
+          return false;
+        }
+        // Deliberately generic: an unknown address and other non-network errors look the same.
+        setMessage(GENERIC_OTP_MESSAGE);
+        return true;
+      } finally {
         setSending(false);
       }
     },

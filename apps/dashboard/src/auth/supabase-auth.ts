@@ -12,7 +12,12 @@ export class SupabaseAuthService implements AuthService {
 
   async signInWithOtp(email: string): Promise<void> {
     const { error } = await this.sb.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
-    if (error) throw new ApiError(400, 'OTP_SEND_FAILED', error.message);
+    if (error) {
+      if (error.name === 'AuthRetryableFetchError' && !error.status) {
+        throw new ApiError(0, 'CONNECTION_ERROR', 'Could not reach the sign-in service. Check your connection and try again.');
+      }
+      throw new ApiError(400, 'OTP_SEND_FAILED', error.message);
+    }
   }
 
   async verifyOtp(email: string, token: string): Promise<void> {

@@ -23,8 +23,14 @@ const loginSchema = z.object({
 });
 
 export async function authRoutes(app: FastifyInstance) {
-  // POST /api/auth/login
+  // POST /api/auth/login (legacy; disabled outside automated test suite)
   app.post('/api/auth/login', async (request, reply) => {
+    if (process.env.NODE_ENV !== 'test') {
+      return reply.status(410).send({
+        error: 'PASSWORD_LOGIN_DISABLED',
+        message: 'Password login is disabled. Sign in with an email one-time code.',
+      });
+    }
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       throw Errors.badRequest('Invalid login payload', parsed.error.issues);

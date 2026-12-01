@@ -3,8 +3,6 @@ import {
   AlertCircle,
   BookOpen,
   Code2,
-  Eye,
-  EyeOff,
   GraduationCap,
   Lock,
   Mail,
@@ -12,7 +10,7 @@ import {
   Sparkles,
   WifiOff,
 } from 'lucide-react';
-import { CAN_CONFIGURE_SERVER, getApiBaseUrl, login, requestOtp, setApiBaseUrl, verifyOtp } from '../lib/api';
+import { CAN_CONFIGURE_SERVER, getApiBaseUrl, requestOtp, setApiBaseUrl, verifyOtp } from '../lib/api';
 import type { User } from '../types';
 
 interface LoginProps {
@@ -21,13 +19,10 @@ interface LoginProps {
 
 export const Login: React.FC<LoginProps> = ({ onSuccess }) => {
   const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
   const [backendUrl, setBackendUrl] = useState(getApiBaseUrl());
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [mode, setMode] = useState<'otp' | 'password'>('otp');
   const [otpSent, setOtpSent] = useState(false);
   const [code, setCode] = useState('');
   const [info, setInfo] = useState('');
@@ -53,33 +48,6 @@ export const Login: React.FC<LoginProps> = ({ onSuccess }) => {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setLoading(true);
-
-    try {
-      const normalizedUrl = backendUrl.trim() || 'http://localhost:3001';
-      setApiBaseUrl(normalizedUrl);
-      const data = await login(email.trim(), password);
-      onSuccess(data.user);
-    } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to sign in. Check your credentials or server.',
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleQuickFill = (studentEmail: string) => {
-    if (!import.meta.env.DEV) return;
-    setMode('password');
-    setEmail(studentEmail);
-    setPassword('Student@123');
-    setError('');
   };
 
   return (
@@ -186,8 +154,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess }) => {
             </div>
           )}
 
-          {mode === 'otp' ? (
-            <form onSubmit={handleOtp}>
+          <form onSubmit={handleOtp}>
               <div className="form-field">
                 <label htmlFor="otp-email">College e-mail address</label>
                 <div className="input-with-icon">
@@ -245,120 +212,8 @@ export const Login: React.FC<LoginProps> = ({ onSuccess }) => {
                 ) : (
                   <span />
                 )}
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={() => {
-                    setMode('password');
-                    setError('');
-                  }}
-                >
-                  Sign in with a password instead
-                </button>
               </div>
             </form>
-          ) : (
-          <form onSubmit={handleSubmit}>
-            <div className="form-field">
-              <label htmlFor="student-email">Email Address</label>
-              <div className="input-with-icon">
-                <Mail size={15} className="leading-icon" />
-                <input
-                  id="student-email"
-                  type="email"
-                  className="input-control"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="student@school.edu"
-                  required
-                  autoComplete="email"
-                />
-              </div>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="student-password">Password</label>
-              <div className="input-with-icon">
-                <Lock size={15} className="leading-icon" />
-                <input
-                  id="student-password"
-                  type={showPassword ? 'text' : 'password'}
-                  className="input-control"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  required
-                  autoComplete="current-password"
-                />
-                <button
-                  type="button"
-                  className="password-toggle"
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                >
-                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
-            </div>
-
-            {CAN_CONFIGURE_SERVER && showServerConfig && (
-              <div className="server-config-box">
-                <div className="form-field" style={{ marginBottom: 0 }}>
-                  <label htmlFor="backend-url-input">PLATFORM API Endpoint</label>
-                  <input
-                    id="backend-url-input"
-                    type="url"
-                    className="input-control"
-                    value={backendUrl}
-                    onChange={(e) => setBackendUrl(e.target.value)}
-                    placeholder="http://localhost:3001"
-                  />
-                </div>
-              </div>
-            )}
-
-            <button type="submit" className="btn btn-primary login-submit-btn" disabled={loading}>
-              {loading ? 'Authenticating…' : 'Sign in'}
-            </button>
-            <div className="login-alt-links">
-              <span />
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => {
-                  setMode('otp');
-                  setError('');
-                }}
-              >
-                Sign in with an e-mail code
-              </button>
-            </div>
-          </form>
-          )}
-
-          {import.meta.env.DEV && (
-            <div className="quick-accounts">
-              <span className="quick-accounts-label">Local Seeded Student Accounts</span>
-              <div className="quick-account-grid">
-                <button
-                  type="button"
-                  className="quick-account-btn"
-                  onClick={() => handleQuickFill('student1@demo-college.test')}
-                >
-                  <strong>Rohan (Demo college)</strong>
-                  <span>student1@demo-college.test</span>
-                </button>
-                <button
-                  type="button"
-                  className="quick-account-btn"
-                  onClick={() => handleQuickFill('student1@riverside.edu')}
-                >
-                  <strong>Alice (Riverside demo)</strong>
-                  <span>student1@riverside.edu</span>
-                </button>
-              </div>
-            </div>
-          )}
         </section>
       </main>
 

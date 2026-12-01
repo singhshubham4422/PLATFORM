@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertCircle, Lock, Mail } from 'lucide-react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabase, loadProfile, type StudentProfile } from '../lib/supabase-client';
 
 // One message whether or not the address is registered, so the form reveals no accounts.
 export const GENERIC_SENT = 'If this e-mail is registered, a sign-in code has been sent.';
+const RESEND_COOLDOWN_SECONDS = 60;
 
 interface Props {
   onSuccess: (profile: StudentProfile) => void;
@@ -19,6 +20,29 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+  const [resendIn, setResendIn] = useState(0);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendIn((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendIn]);
+
+  async function sendOtp(sb: SupabaseClient) {
+    // Errors such as "user not found" are deliberately not shown (no account enumeration).
+    const { error: sendError } = await sb.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } });
+    // Connection problems say nothing about whether an account exists, so they can be shown.
+    if (sendError?.name === 'AuthRetryableFetchError' && !sendError.status) {
+      setError('Could not reach the sign-in service. Check your connection and try again.');
+      return false;
+    }
+    setSent(true);
+    setInfo(GENERIC_SENT);
+    setResendIn(RESEND_COOLDOWN_SECONDS);
+    return true;
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -27,15 +51,7 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
     const sb = client ?? getSupabase();
     try {
       if (!sent) {
-        // Errors such as "user not found" are deliberately not shown (no account enumeration).
-        const { error: sendError } = await sb.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } });
-        // Connection problems say nothing about whether an account exists, so they can be shown.
-        if (sendError?.name === 'AuthRetryableFetchError' && !sendError.status) {
-          setError('Could not reach the sign-in service. Check your connection and try again.');
-          return;
-        }
-        setSent(true);
-        setInfo(GENERIC_SENT);
+        await sendOtp(sb);
         return;
       }
       const { error: verifyError } = await sb.auth.verifyOtp({ email: email.trim(), token: code, type: 'email' });
@@ -106,10 +122,12 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
                   <input
                     id="sb-code"
                     inputMode="numeric"
-                    maxLength={10}
+                    pattern="[0-9]{6,8}"
+                    maxLength={8}
+                    placeholder="8-digit code"
                     className="input-control"
                     value={code}
-                    onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, ''))}
+                    onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
                     required
                     autoFocus
                     autoComplete="one-time-code"
@@ -125,10 +143,24 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
                 <button
                   type="button"
                   className="link-btn"
+                  disabled={resendIn > 0 || busy}
+                  aria-live="polite"
+                  onClick={() => {
+                    setError('');
+                    setBusy(true);
+                    void sendOtp(client ?? getSupabase()).finally(() => setBusy(false));
+                  }}
+                >
+                  {resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code'}
+                </button>
+                <button
+                  type="button"
+                  className="link-btn"
                   onClick={() => {
                     setSent(false);
                     setCode('');
                     setInfo('');
+                    setResendIn(0);
                   }}
                 >
                   Use a different e-mail
