@@ -89,7 +89,8 @@ jobs:
         run: pnpm check:edge-sync
       - name: Supabase RLS and auth-hook tests
         run: |
-          PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS platform_supabase_test WITH (FORCE); CREATE DATABASE platform_supabase_test OWNER postgres;"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS platform_supabase_test WITH (FORCE);"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE platform_supabase_test OWNER postgres;"
           PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d platform_supabase_test -v ON_ERROR_STOP=1 -f supabase/tests-support/auth-stub.sql
           for f in $(ls supabase/migrations/*.sql | sort); do
             PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres -d platform_supabase_test -v ON_ERROR_STOP=1 -f "$f"
