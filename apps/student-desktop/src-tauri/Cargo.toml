@@ -27,6 +27,10 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.12.5", features = [] }
 tauri-plugin-log = "2"
+# Official single-instance handling: a second launch focuses the running window and exits 0.
+tauri-plugin-single-instance = "2"
+# Used to show a readable message if the local database cannot be opened at startup.
+tauri-plugin-dialog = "2"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
 sha2 = "=0.10.9"

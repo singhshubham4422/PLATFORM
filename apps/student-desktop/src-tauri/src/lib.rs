@@ -324,75 +324,40 @@ fn store_import_legacy(
     with_conn(&state, |c| store::import_legacy(c, &uid, &export))
 }
 
-struct SingleInstanceGuard {
-    #[cfg(windows)]
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(unix)]
-    _file: std::fs::File,
-}
-#[cfg(windows)]
-unsafe impl Send for SingleInstanceGuard {}
-#[cfg(windows)]
-unsafe impl Sync for SingleInstanceGuard {}
-
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.handle);
-        }
-    }
-}
-
-fn acquire_single_instance(app_data_dir: &std::path::Path) -> Result<SingleInstanceGuard, String> {
-    #[cfg(windows)]
-    {
-        let _ = app_data_dir;
-        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
-        let name: Vec<u16> = "Local\\com.platform.student.single-instance\0"
-            .encode_utf16()
-            .collect();
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err("Failed to create single-instance mutex".into());
-        }
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err("PLATFORM Student is already running.".into());
-        }
-        Ok(SingleInstanceGuard { handle })
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let lock_path = app_data_dir.join(".instance.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| format!("Failed to open instance lock: {e}"))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err("PLATFORM Student is already running.".into());
-        }
-        Ok(SingleInstanceGuard { _file: file })
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        // Official single-instance plugin: a second launch focuses the already-running window and
+        // the new process exits 0. It must be registered before the other plugins.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let instance_guard = acquire_single_instance(&dir)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
-            app.manage(instance_guard);
-            let conn = store::open(&dir.join("platform.db"))
-                .map_err(|e| format!("cannot open local database: {e}"))?;
+            let conn = match store::open(&dir.join("platform.db")) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    // Show a readable message instead of vanishing (or panicking through .expect).
+                    let message = format!(
+                        "PLATFORM Student could not open its local database.\n\n{e}\n\nThe file may be locked by another copy of the app, or damaged. Close any other copies and try again."
+                    );
+                    eprintln!("{message}");
+                    app.dialog()
+                        .message(&message)
+                        .title("PLATFORM Student")
+                        .kind(MessageDialogKind::Error)
+                        .blocking_show();
+                    std::process::exit(1);
+                }
+            };
             app.manage(Store(Mutex::new(conn)));
             app.manage(ActiveUser(Mutex::new(None)));
             app.manage(runner::RunRegistry::default());
@@ -466,15 +431,24 @@ pub fn run() {
             assessment_store_key,
             assessment_status
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app_handle, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Some(runs) = app_handle.try_state::<runner::RunRegistry>()
-            {
-                runs.cancel_all();
-            }
-        });
+        .build(tauri::generate_context!());
+
+    let app = match builder {
+        Ok(app) => app,
+        Err(err) => {
+            // Never panic silently: report clearly, then exit non-zero.
+            eprintln!("PLATFORM Student failed to start: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit)
+            && let Some(runs) = app_handle.try_state::<runner::RunRegistry>()
+        {
+            runs.cancel_all();
+        }
+    });
 }
 
 #[tauri::command]
