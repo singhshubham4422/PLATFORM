@@ -10,6 +10,7 @@ import { getOfflineSync, setSyncExpectedUser } from '../lib/offline-runtime';
 import { offlineConfig } from '../lib/offline-config';
 import { getCursor, setActiveUser, setCursor } from '../lib/offline-store';
 import { setBrowserStoreUser } from '../lib/local-store';
+import { RecoveryScreen } from './RecoveryScreen';
 
 const PROFILE_CURSOR = 'profile:v1';
 // Sign-out must not hang on a slow network: bound the final sync so the session always drops.
@@ -35,6 +36,7 @@ export const OfflineApp: React.FC = () => {
   const [configError, setConfigError] = useState('');
   const [reconnecting, setReconnecting] = useState(false);
   const [section, setSection] = useState<Section>('platform');
+  const [showRecovery, setShowRecovery] = useState(false);
   const sessionStart = useRef(0);
   const lastFocusRefresh = useRef(0);
   // Guards against a late async result overwriting newer state or another user's state.
@@ -306,19 +308,29 @@ export const OfflineApp: React.FC = () => {
     );
   }
   if (!profile) {
+    if (showRecovery) {
+      return <RecoveryScreen onBack={() => setShowRecovery(false)} />;
+    }
     return (
-      <SupabaseLogin
-        onSuccess={async (p) => {
-          // A completed sign-in is a new user epoch: discard any stale restore result.
-          restoreGen.current++;
-          await setActiveUser(p.id);
-          setBrowserStoreUser(p.id);
-          setSyncExpectedUser(p.id);
-          // Keep a local copy of the profile so the app opens offline next time.
-          void setCursor(PROFILE_CURSOR, JSON.stringify(p)).catch(() => undefined);
-          setProfile(p);
-        }}
-      />
+      <div>
+        <SupabaseLogin
+          onSuccess={async (p) => {
+            // A completed sign-in is a new user epoch: discard any stale restore result.
+            restoreGen.current++;
+            await setActiveUser(p.id);
+            setBrowserStoreUser(p.id);
+            setSyncExpectedUser(p.id);
+            // Keep a local copy of the profile so the app opens offline next time.
+            void setCursor(PROFILE_CURSOR, JSON.stringify(p)).catch(() => undefined);
+            setProfile(p);
+          }}
+        />
+        <div style={{ textAlign: 'center', padding: '0 16px 24px' }}>
+          <button className="btn" onClick={() => setShowRecovery(true)}>
+            Recover old work from this computer
+          </button>
+        </div>
+      </div>
     );
   }
 

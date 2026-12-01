@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 
 const mocks = vi.hoisted(() => ({
@@ -40,6 +40,7 @@ vi.mock('../lib/offline-store', () => ({
 }));
 vi.mock('../lib/local-store', () => ({ setBrowserStoreUser: mocks.setBrowserStoreUser }));
 vi.mock('../lib/offline-config', () => ({ offlineConfig: mocks.offlineConfig }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => false) }));
 vi.mock('../components/SyncStatus', () => ({ SyncStatus: () => null }));
 vi.mock('../platform/PlatformHome', () => ({ PlatformHome: () => null }));
 vi.mock('../platform/AssessmentView', () => ({ AssessmentView: () => null }));
@@ -134,6 +135,19 @@ describe('OfflineApp startup', () => {
 
     await screen.findByLabelText(/College e-mail address/i);
     expect(screen.queryByText(/Reconnect once to finish updating/i)).toBeNull();
+  });
+
+  it('opens the recover-old-work screen from the login form and returns to sign in', async () => {
+    mocks.inspectStoredSession.mockResolvedValue({ kind: 'no_session' });
+
+    render(<OfflineApp />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Recover old work from this computer/i }));
+    await screen.findByRole('heading', { name: /Recover old work/i });
+    expect(screen.queryByLabelText(/College e-mail address/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Back to sign in/i }));
+    await screen.findByLabelText(/College e-mail address/i);
   });
 });
 

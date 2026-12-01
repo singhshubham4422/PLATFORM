@@ -352,6 +352,24 @@ const MIGRATIONS: &[(i64, &str)] = &[
     CREATE INDEX idx_activity_batches_user ON activity_batches (user_id, uploaded_at, created_at);
     "#,
     ),
+    (
+        6,
+        r#"
+    -- v5 rebuilt activity_batches with a NOT NULL user_id and quarantined its rows without
+    -- the gz payload, so compressed activity data was only preserved in the pre-v5 backup.
+    -- v6 keeps that backup as the source of truth for recovery and never assigns recovered
+    -- work to a user: rows land here and can only be inspected or exported by hand.
+    CREATE TABLE recovered_activity_batches (
+        batch_id     TEXT PRIMARY KEY,
+        created_at   TEXT NOT NULL,
+        event_count  INTEGER NOT NULL,
+        sha256       TEXT NOT NULL,
+        gz           BLOB,
+        validation   TEXT NOT NULL CHECK (validation IN ('VALID','MISMATCH','NO_BLOB')),
+        recovered_at TEXT NOT NULL
+    );
+    "#,
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -361,7 +379,230 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     backup_before_v5(&mut conn, path)?;
     migrate(&mut conn)?;
+    recover_activity_batches_from_backup(&conn, path)?;
+    restrict_backup_permissions(path);
     Ok(conn)
+}
+
+fn backup_path_for(db_path: &Path) -> std::path::PathBuf {
+    db_path.with_extension("db.pre-v5.bak")
+}
+
+type BackupBatchRow = (String, String, i64, String, Option<Vec<u8>>);
+type ExportBatchRow = (String, String, i64, String, Option<Vec<u8>>, String);
+
+#[cfg(unix)]
+fn restrict_backup_permissions(db_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let backup = backup_path_for(db_path);
+    if backup.exists() {
+        let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_backup_permissions(_db_path: &Path) {}
+
+/// Copies activity_batches (including the gz payload v5 dropped) out of the pre-v5 backup.
+/// Runs on every open but is idempotent: rows are keyed by batch_id and only ever replaced
+/// with the same backup content. A blob whose SHA-256 no longer matches the stored digest is
+/// kept for inspection but marked MISMATCH rather than trusted.
+fn recover_activity_batches_from_backup(conn: &Connection, db_path: &Path) -> rusqlite::Result<()> {
+    let backup = backup_path_for(db_path);
+    if !backup.exists() {
+        return Ok(());
+    }
+    let has_recovered_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovered_activity_batches')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_recovered_table {
+        return Ok(());
+    }
+    conn.execute(
+        "ATTACH DATABASE ?1 AS pre_v5",
+        [backup.to_string_lossy().as_ref()],
+    )?;
+    let result = (|| -> rusqlite::Result<()> {
+        let has_old_batches: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pre_v5.sqlite_master WHERE type='table' AND name='activity_batches')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_old_batches {
+            return Ok(());
+        }
+        let rows: Vec<BackupBatchRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT batch_id, created_at, event_count, sha256, gz FROM pre_v5.activity_batches",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (batch_id, created_at, event_count, sha256, gz) in rows {
+            let (blob, validation) = match gz {
+                None => (None, "NO_BLOB"),
+                Some(bytes) => {
+                    let digest = crate::attempts::sha256_hex(&bytes);
+                    let ok = digest.eq_ignore_ascii_case(sha256.trim());
+                    (Some(bytes), if ok { "VALID" } else { "MISMATCH" })
+                }
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO recovered_activity_batches
+                 (batch_id, created_at, event_count, sha256, gz, validation, recovered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                rusqlite::params![batch_id, created_at, event_count, sha256, blob, validation],
+            )?;
+        }
+        Ok(())
+    })();
+    let detach = conn.execute("DETACH DATABASE pre_v5", []);
+    result?;
+    detach?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceCount {
+    pub source_table: String,
+    pub count: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySummary {
+    pub quarantined: Vec<SourceCount>,
+    pub batches_total: i64,
+    pub batches_valid: i64,
+    pub batches_mismatch: i64,
+    pub batches_missing: i64,
+    pub batch_bytes: i64,
+}
+
+pub fn recovery_summary(conn: &Connection) -> rusqlite::Result<RecoverySummary> {
+    let mut quarantined = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT source_table, COUNT(*) FROM quarantine_unowned GROUP BY source_table ORDER BY source_table",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SourceCount {
+                source_table: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?;
+        for row in rows {
+            quarantined.push(row?);
+        }
+    }
+    let (total, valid, mismatch, missing, bytes): (i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN validation = 'VALID' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN validation = 'MISMATCH' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN validation = 'NO_BLOB' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(LENGTH(gz)), 0)
+         FROM recovered_activity_batches",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    Ok(RecoverySummary {
+        quarantined,
+        batches_total: total,
+        batches_valid: valid,
+        batches_mismatch: mismatch,
+        batches_missing: missing,
+        batch_bytes: bytes,
+    })
+}
+
+/// Writes quarantined rows and recovered batches to a user-chosen file. The document has no
+/// owner field: recovered work is never bound to whoever signs in later.
+pub fn export_recovery(conn: &Connection, dest: &Path) -> Result<RecoverySummary, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+
+    let summary = recovery_summary(conn).map_err(|e| e.to_string())?;
+
+    let mut quarantine_rows = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_table, row_json, quarantined_at FROM quarantine_unowned ORDER BY quarantined_at, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (source_table, row_json, quarantined_at) = row.map_err(|e| e.to_string())?;
+            let value: serde_json::Value =
+                serde_json::from_str(&row_json).unwrap_or(serde_json::Value::String(row_json));
+            quarantine_rows.push(serde_json::json!({
+                "sourceTable": source_table,
+                "row": value,
+                "quarantinedAt": quarantined_at,
+            }));
+        }
+    }
+
+    let mut batches = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT batch_id, created_at, event_count, sha256, gz, validation FROM recovered_activity_batches ORDER BY created_at, batch_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<ExportBatchRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (batch_id, created_at, event_count, sha256, gz, validation) in rows {
+            batches.push(serde_json::json!({
+                "batchId": batch_id,
+                "createdAt": created_at,
+                "eventCount": event_count,
+                "sha256": sha256,
+                "validation": validation,
+                "gzBase64": gz.map(|b| B64.encode(b)),
+            }));
+        }
+    }
+
+    let doc = serde_json::json!({
+        "format": "platform-recovered-work-v1",
+        "quarantined": quarantine_rows,
+        "batches": batches,
+        "summary": summary,
+    });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    std::fs::write(dest, text).map_err(|e| e.to_string())?;
+    Ok(summary)
 }
 
 fn backup_before_v5(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -1148,6 +1389,118 @@ mod tests {
             legacy_insert.is_err(),
             "downgraded un-scoped insert must fail closed"
         );
+
+        drop(c);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v6_recovers_activity_batches_from_pre_v5_backup_without_assigning_work() {
+        let dir = std::env::temp_dir().join(format!("lp-v6-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("platform.db");
+
+        let good_gz: Vec<u8> = b"\x1f\x8b\x08\x00good-batch-bytes".to_vec();
+        let good_sha = crate::attempts::sha256_hex(&good_gz);
+        let bad_gz: Vec<u8> = b"\x1f\x8b\x08\x00tampered-bytes".to_vec();
+
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE local_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            for (v, sql) in &MIGRATIONS[..4] {
+                c.execute_batch(sql).unwrap();
+                c.execute(
+                    "INSERT INTO local_schema_migrations(version, applied_at) VALUES(?1, 'old')",
+                    [v],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO code_drafts(question_id, assignment_id, language_id, source_text, revision, updated_at, synced)
+                 VALUES('q1', '', 'PYTHON', 'legacy_code', 1, '2026-01-01T00:00:00Z', 0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO activity_batches(batch_id, created_at, event_count, sha256, gz, uploaded_at)
+                 VALUES('b-good', '2026-01-01T00:00:00Z', 7, ?1, ?2, NULL),
+                       ('b-bad', '2026-01-02T00:00:00Z', 3, 'deadbeef', ?3, NULL)",
+                rusqlite::params![good_sha, good_gz, bad_gz],
+            )
+            .unwrap();
+        }
+
+        let c = open(&path).unwrap();
+        let summary = recovery_summary(&c).unwrap();
+        assert_eq!(summary.batches_total, 2);
+        assert_eq!(summary.batches_valid, 1);
+        assert_eq!(summary.batches_mismatch, 1);
+        assert_eq!(
+            summary
+                .quarantined
+                .iter()
+                .find(|s| s.source_table == "code_drafts")
+                .map(|s| s.count),
+            Some(1),
+            "v5 quarantine must be preserved"
+        );
+        assert!(
+            list_drafts(&c, UA).unwrap().is_empty(),
+            "recovered batches must never be assigned to a signed-in user"
+        );
+
+        let restored_gz: Vec<u8> = c
+            .query_row(
+                "SELECT gz FROM recovered_activity_batches WHERE batch_id = 'b-good'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            restored_gz, good_gz,
+            "valid backup blob must be restored byte-for-byte"
+        );
+        let bad_validation: String = c
+            .query_row(
+                "SELECT validation FROM recovered_activity_batches WHERE batch_id = 'b-bad'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_validation, "MISMATCH");
+
+        // Export writes a user-chosen file with counts + batch data, but no owner binding.
+        let export_path = dir.join("recovered-work.json");
+        let exported = export_recovery(&c, &export_path).unwrap();
+        assert_eq!(exported.batches_total, 2);
+        let text = std::fs::read_to_string(&export_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["batches"].as_array().unwrap().len(), 2);
+        assert!(doc.get("userId").is_none() && doc.get("user_id").is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path.with_extension("db.pre-v5.bak"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "backup must be owner-only");
+        }
+
+        // Idempotent: reopening must not duplicate or drop recovered rows.
+        drop(c);
+        let c = open(&path).unwrap();
+        let count: i64 = c
+            .query_row("SELECT COUNT(*) FROM recovered_activity_batches", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
 
         drop(c);
         let _ = std::fs::remove_dir_all(dir);

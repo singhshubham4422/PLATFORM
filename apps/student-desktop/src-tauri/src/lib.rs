@@ -324,6 +324,45 @@ fn store_import_legacy(
     with_conn(&state, |c| store::import_legacy(c, &uid, &export))
 }
 
+// Recovery is deliberately available before sign-in so old work can be exported without
+// binding it to whoever is at the keyboard. It only reads quarantined/recovered rows.
+#[tauri::command]
+fn recovery_summary(state: State<Store>) -> CmdResult<store::RecoverySummary> {
+    with_conn(&state, |c| store::recovery_summary(c))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryExportResult {
+    path: String,
+    summary: store::RecoverySummary,
+}
+
+#[tauri::command]
+fn recovery_export(app: tauri::AppHandle, state: State<Store>) -> CmdResult<RecoveryExportResult> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name("recovered-work.json")
+        .add_filter("JSON", &["json"])
+        .blocking_save_file();
+    let dest = match picked {
+        Some(FilePath::Path(path)) => path,
+        Some(_) => return Err("EXPORT_UNSUPPORTED: choose a local file path".into()),
+        None => return Err("EXPORT_CANCELLED: no file chosen".into()),
+    };
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "local database lock poisoned".to_string())?;
+    let summary = store::export_recovery(&guard, &dest)?;
+    Ok(RecoveryExportResult {
+        path: dest.to_string_lossy().into_owned(),
+        summary,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -406,6 +445,8 @@ pub fn run() {
             store_set_cursor,
             store_get_cursor,
             store_import_legacy,
+            recovery_summary,
+            recovery_export,
             runtimes_list,
             runtimes_available,
             runtimes_install,
