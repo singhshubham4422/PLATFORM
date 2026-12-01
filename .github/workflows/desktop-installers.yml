@@ -86,7 +86,7 @@ jobs:
           key: ${{ matrix.label }}-runtimes-${{ hashFiles('apps/student-desktop/scripts/fetch-runtimes.mjs') }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf xdg-utils rpm2cpio cpio xvfb
+        run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf xdg-utils libarchive-tools xvfb
       - run: pnpm install --frozen-lockfile
       - name: Fetch bundled compilers
         run: pnpm --filter @platform/student-desktop runtimes:fetch
@@ -168,7 +168,7 @@ jobs:
           RPMROOT="$TMP/rpm/root"
           mkdir -p "$RPMROOT"
           echo 'Extracting RPM.'
-          rpm2cpio "$RPM" | (cd "$RPMROOT" && cpio -idm --quiet)
+          bsdtar -xf "$RPM" -C "$RPMROOT"
           APP_RT="$TMP/appimage/squashfs-root/usr/lib/PLATFORM Student/runtimes"
           RPM_RT="$RPMROOT/usr/lib/PLATFORM Student/runtimes"
           for RUNTIME_ROOT in "$APP_RT" "$RPM_RT"; do
