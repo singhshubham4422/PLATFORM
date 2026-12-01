@@ -269,7 +269,7 @@ importers:
         specifier: workspace:*
         version: link:../../packages/language-config
       '@supabase/supabase-js':
-        specifier: ^2.58.0
+        specifier: 2.119.2
         version: 2.119.2
       react:
         specifier: 19.1.10
