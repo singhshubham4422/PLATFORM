@@ -324,13 +324,16 @@ mod probe {
         let mut rt = runtime("runner_probe.exe", &["env"]);
         rt.compile = Some(vec![rt.run[0].clone(), "env".into()]);
         let work = tempfile::tempdir().unwrap();
-        let seed_cache = work.path().join("seed-zig");
+        let seed_cache = work
+            .path()
+            .join("seed-zig")
+            .join(rt.language.to_ascii_lowercase());
         std::fs::create_dir_all(&seed_cache).unwrap();
         std::fs::write(seed_cache.join("libc.a"), b"clean-seed-bytes").unwrap();
         write_seed_manifest(&seed_cache).unwrap();
         rt.env = vec![(
             "ZIG_GLOBAL_CACHE_DIR".into(),
-            seed_cache.to_string_lossy().into_owned(),
+            work.path().join("seed-zig").to_string_lossy().into_owned(),
         )];
 
         let exe = std::path::Path::new(&rt.path).join(if cfg!(windows) {
@@ -341,7 +344,7 @@ mod probe {
         let run1 = tempfile::tempdir_in(work.path()).unwrap();
         let mut cmd1 = std::process::Command::new(&exe);
         cmd1.arg("env");
-        minimal_env(&mut cmd1, &rt, run1.path(), true);
+        minimal_env(&mut cmd1, &rt, run1.path(), true, &AtomicBool::new(false));
         let out1 = String::from_utf8_lossy(&cmd1.output().unwrap().stdout).into_owned();
         // Both ZIG_GLOBAL_CACHE_DIR and ZIG_LOCAL_CACHE_DIR must be private per run, NOT seed_cache!
         assert!(out1.contains(&format!(
@@ -365,7 +368,7 @@ mod probe {
         let run2 = tempfile::tempdir_in(work.path()).unwrap();
         let mut cmd2 = std::process::Command::new(&exe);
         cmd2.arg("env");
-        minimal_env(&mut cmd2, &rt, run2.path(), true);
+        minimal_env(&mut cmd2, &rt, run2.path(), true, &AtomicBool::new(false));
         let _ = cmd2.output().unwrap();
         assert!(
             !run2
@@ -375,6 +378,45 @@ mod probe {
                 .exists()
         );
         assert!(!run2.path().join("zig-global").join("libc.a").exists());
+    }
+
+    #[test]
+    fn zig_seed_is_namespaced_per_language() {
+        let mut c = runtime("runner_probe.exe", &["env"]);
+        c.language = "C".into();
+        c.env = vec![("ZIG_GLOBAL_CACHE_DIR".into(), "/shared/zig".into())];
+        let mut cpp = c.clone();
+        cpp.language = "CPP".into();
+        let c_seed = seed_dir_for(&c).unwrap();
+        let cpp_seed = seed_dir_for(&cpp).unwrap();
+        assert_eq!(c_seed.file_name().unwrap(), "c");
+        assert_eq!(cpp_seed.file_name().unwrap(), "cpp");
+        assert_eq!(c_seed.parent(), cpp_seed.parent());
+        assert!(seed_dir_for(&runtime("runner_probe.exe", &["env"])).is_none());
+    }
+
+    #[test]
+    fn seed_copy_hashes_while_copying_and_stops_when_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(seed.join("o")).unwrap();
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(seed.join("o").join("blob"), &payload).unwrap();
+        write_seed_manifest(&seed).unwrap();
+
+        let dest = tmp.path().join("dest");
+        assert!(copy_verified_seed(&seed, &dest, &AtomicBool::new(false)));
+        assert_eq!(std::fs::read(dest.join("o").join("blob")).unwrap(), payload);
+
+        std::fs::write(seed.join("o").join("blob"), b"tampered").unwrap();
+        let dest2 = tmp.path().join("dest2");
+        assert!(!copy_verified_seed(&seed, &dest2, &AtomicBool::new(false)));
+        assert!(!dest2.join("o").join("blob").exists());
+
+        std::fs::write(seed.join("o").join("blob"), &payload).unwrap();
+        let dest3 = tmp.path().join("dest3");
+        assert!(!copy_verified_seed(&seed, &dest3, &AtomicBool::new(true)));
+        assert!(!dest3.join("o").join("blob").exists());
     }
 
     #[test]

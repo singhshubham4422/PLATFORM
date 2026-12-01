@@ -8,6 +8,7 @@ mod spec;
 mod tests;
 
 use crate::runtimes::ResolvedRuntime;
+use sha2::{Digest, Sha256};
 pub use spec::{Limits, Mode, RunResult, RunSpec, TestCase, TestResult};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -281,36 +282,87 @@ fn write_seed_manifest(seed_dir: &Path) -> Result<(), String> {
     fs::write(seed_dir.join(SEED_MANIFEST_FILE), json).map_err(|e| format!("IO: {e}"))
 }
 
-/// Copies a seed Zig cache into `dest` ONLY if `seed.manifest` exists and every file's SHA-256
-/// matches (and no extra/tampered files exist). Uses real file copies, never hardlinks.
-fn copy_verified_seed(seed_dir: &Path, dest: &Path) -> bool {
-    let manifest_path = seed_dir.join(SEED_MANIFEST_FILE);
-    let Ok(raw) = fs::read(&manifest_path) else {
+/// Seed caches are namespaced per language under the configured cache root: C and C++ share the
+/// same `ZIG_GLOBAL_CACHE_DIR` value, so without this the first warm-up wrote the manifest and the
+/// other language was skipped.
+fn seed_dir_for(rt: &ResolvedRuntime) -> Option<PathBuf> {
+    let (_, seed) = rt.env.iter().find(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR")?;
+    Some(Path::new(seed).join(rt.language.to_ascii_lowercase()))
+}
+
+fn copy_and_hash(src: &Path, dst: &Path, expected: &str, cancel: &AtomicBool) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut input) = fs::File::open(src) else {
+        return false;
+    };
+    let Ok(mut output) = fs::File::create(dst) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        hasher.update(&buf[..n]);
+        if output.write_all(&buf[..n]).is_err() {
+            return false;
+        }
+    }
+    if output.flush().is_err() {
+        return false;
+    }
+    format!("{:x}", hasher.finalize()) == expected
+}
+
+/// Copies a language seed into `dest` ONLY if `.seed-manifest.json` exists and every listed file
+/// matches its SHA-256. Hashing happens while the bytes are copied (one pass), and a cancelled
+/// compile stops the copy. Files not in the manifest are never copied, so a poisoned extra file in
+/// the seed cannot leak into a student compile.
+fn copy_verified_seed(seed_dir: &Path, dest: &Path, cancel: &AtomicBool) -> bool {
+    let Ok(raw) = fs::read(seed_dir.join(SEED_MANIFEST_FILE)) else {
         return false;
     };
     let Ok(expected) = serde_json::from_slice::<BTreeMap<String, String>>(&raw) else {
         return false;
     };
-    let mut actual = BTreeMap::new();
-    if hash_tree(seed_dir, seed_dir, &mut actual).is_err() || actual != expected {
-        return false;
-    }
-    for rel in expected.keys() {
+    for (rel, want) in &expected {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
         let src = seed_dir.join(rel);
         let dst = dest.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
         if let Some(parent) = dst.parent()
             && fs::create_dir_all(parent).is_err()
         {
             return false;
         }
-        if fs::copy(&src, &dst).is_err() {
+        if !copy_and_hash(&src, &dst, want, cancel) {
+            let _ = fs::remove_file(&dst);
             return false;
         }
     }
     true
 }
 
-fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile: bool) {
+fn minimal_env(
+    command: &mut Command,
+    rt: &ResolvedRuntime,
+    work: &Path,
+    compile: bool,
+    cancel: &AtomicBool,
+) {
     command.env_clear();
     let runtime_bin = Path::new(&rt.path).join("bin");
     let mut paths = vec![runtime_bin];
@@ -353,8 +405,8 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile
         let local_dir = work.join("zig-local");
         let _ = fs::create_dir_all(&global_dir);
         let _ = fs::create_dir_all(&local_dir);
-        if let Some((_, seed)) = rt.env.iter().find(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR") {
-            let _ = copy_verified_seed(Path::new(seed), &global_dir);
+        if let Some(seed) = seed_dir_for(rt) {
+            let _ = copy_verified_seed(&seed, &global_dir, cancel);
         }
         command.env("ZIG_GLOBAL_CACHE_DIR", global_dir);
         command.env("ZIG_LOCAL_CACHE_DIR", local_dir);
@@ -416,7 +468,7 @@ fn execute(
     }
     #[cfg(not(windows))]
     hide_console(&mut cmd);
-    minimal_env(&mut cmd, rt, work, compile);
+    minimal_env(&mut cmd, rt, work, compile, cancel);
     #[cfg(unix)]
     limits_unix::set_limits(&mut cmd, cpu_time, mem_mb, rt.language == "JAVA", compile);
     let start = Instant::now();
@@ -1043,12 +1095,12 @@ pub fn warm_up(rt: &ResolvedRuntime, work_root: &Path) -> Result<(), String> {
         return Ok(());
     }
     if out.code == Some(0) && !out.timed {
-        if let Some((_, seed)) = rt.env.iter().find(|(k, _)| k == "ZIG_GLOBAL_CACHE_DIR") {
+        if let Some(seed_dir) = seed_dir_for(rt) {
             let compiled_cache = root.join("zig-global");
-            let seed_dir = Path::new(seed);
             if compiled_cache.is_dir() && !seed_dir.join(SEED_MANIFEST_FILE).is_file() {
-                let _ = copy_dir_all(&compiled_cache, seed_dir);
-                let _ = write_seed_manifest(seed_dir);
+                let _ = fs::create_dir_all(&seed_dir);
+                let _ = copy_dir_all(&compiled_cache, &seed_dir);
+                let _ = write_seed_manifest(&seed_dir);
             }
         }
         Ok(())
