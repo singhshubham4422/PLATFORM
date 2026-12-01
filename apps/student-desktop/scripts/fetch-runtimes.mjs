@@ -17,7 +17,67 @@ import { fileURLToPath } from 'node:url';
 
 const PYTHON = { version: '3.12.7', release: '20241016' };
 const ZIG = { version: '0.13.0' };
-const JAVA = { feature: 21 };
+const JAVA = { feature: 21, version: '21.0.13', tag: 'jdk-21.0.13.1%2B2' };
+
+// Pinned runtime archives and SHA-256 checksums per target for reproducible builds.
+const PINNED_RUNTIMES = {
+  'windows-x86_64': {
+    python: {
+      url: 'https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7%2B20241016-x86_64-pc-windows-msvc-install_only_stripped.tar.gz',
+      sha256: 'fa8ac308a7cd1774d599ad9a29f1e374fbdc11453b12a8c50cc4afdb5c4bfd1a',
+    },
+    zig: {
+      url: 'https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip',
+      sha256: 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158',
+    },
+    java: {
+      url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip',
+      sha256: 'bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2',
+    },
+  },
+  'macos-aarch64': {
+    python: {
+      url: 'https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7%2B20241016-aarch64-apple-darwin-install_only_stripped.tar.gz',
+      sha256: '95dd397e3aef4cc1846867cf20be704bdd74edd16ea8032caf01e48f0c53d65d',
+    },
+    zig: {
+      url: 'https://ziglang.org/download/0.13.0/zig-macos-aarch64-0.13.0.tar.xz',
+      sha256: '46fae219656545dfaf4dce12fb4e8685cec5b51d721beee9389ab4194d43394c',
+    },
+    java: {
+      url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13.1_2.tar.gz',
+      sha256: '48067f2b7c958ed104a9d8a5749be7d25220b0a356b4d2d1bcfaab3e16ad0b14',
+    },
+  },
+  'macos-x86_64': {
+    python: {
+      url: 'https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7%2B20241016-x86_64-apple-darwin-install_only_stripped.tar.gz',
+      sha256: '848405b92bda20fad1f9bba99234c7d3f11e0b31e46f89835d1cb3d735e932aa',
+    },
+    zig: {
+      url: 'https://ziglang.org/download/0.13.0/zig-macos-x86_64-0.13.0.tar.xz',
+      sha256: '8b06ed1091b2269b700b3b07f8e3be3b833000841bae5aa6a09b1a8b4773effd',
+    },
+    java: {
+      url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_mac_hotspot_21.0.13.1_2.tar.gz',
+      sha256: '1b5eff1741bb83d32e2e19aade71452bb42e40f047c01d3e178d438304c9a26d',
+    },
+  },
+  'linux-x86_64': {
+    python: {
+      url: 'https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7%2B20241016-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz',
+      sha256: '3a4d53a7ba3916c0c1f35cbbe57068e2571b138389f29cf5c35367fec8f4c617',
+    },
+    zig: {
+      url: 'https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz',
+      sha256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea',
+    },
+    java: {
+      url: 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz',
+      sha256: 'bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e',
+    },
+  },
+};
 // Modules a student program needs: core library, the compiler (javac) and common extras.
 const JAVA_MODULES = [
   'java.base',
@@ -47,34 +107,48 @@ const tarBin = win
 const log = (msg) => console.log(`[runtimes] ${msg}`);
 
 async function download(url, file, expectedSha256) {
+  if (!expectedSha256 || !/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+    throw new Error(`Missing or invalid SHA-256 checksum for ${url}`);
+  }
   if (existsSync(file) && (await sha256(file)) === expectedSha256) {
     log(`cached ${path.basename(file)}`);
     return file;
   }
-  log(`downloading ${url}`);
   await mkdir(path.dirname(file), { recursive: true });
-  const res = await fetch(url, {
-    redirect: 'follow',
-    headers: { 'user-agent': 'platform-runtime-fetch' },
-  });
-  if (!res.ok || !res.body) throw new Error(`GET ${url} -> ${res.status}`);
-  await pipeline(Readable.fromWeb(res.body), createWriteStream(file));
-  const actual = await sha256(file);
-  if (actual !== expectedSha256)
-    throw new Error(`SHA-256 mismatch for ${url}: ${actual} != ${expectedSha256}`);
-  return file;
+  const maxAttempts = 4;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      log(`downloading ${url} (attempt ${attempt}/${maxAttempts})`);
+      const res = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'user-agent': 'platform-runtime-fetch' },
+      });
+      if (!res.ok || !res.body) throw new Error(`GET ${url} -> ${res.status}`);
+      await pipeline(Readable.fromWeb(res.body), createWriteStream(file));
+      const actual = await sha256(file);
+      if (actual !== expectedSha256) {
+        await rm(file, { force: true });
+        throw new Error(`SHA-256 mismatch for ${url}: ${actual} != ${expectedSha256}`);
+      }
+      return file;
+    } catch (err) {
+      lastError = err;
+      await rm(file, { force: true }).catch(() => undefined);
+      if (attempt < maxAttempts) {
+        const delayMs = 1000 * 2 ** (attempt - 1);
+        log(`download failed (${err instanceof Error ? err.message : String(err)}); retrying in ${delayMs}ms`);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastError;
 }
 
 async function sha256(file) {
   const hash = createHash('sha256');
   await pipeline(createReadStream(file), hash);
   return hash.digest('hex');
-}
-
-async function getText(url) {
-  const res = await fetch(url, { headers: { 'user-agent': 'platform-runtime-fetch' } });
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
-  return res.text();
 }
 
 async function extract(archive, dest) {
@@ -89,23 +163,12 @@ async function onlyChild(dir) {
   return path.join(dir, entries[0].name);
 }
 
-async function fetchPython(work) {
-  const triple = {
-    'windows-x86_64': 'x86_64-pc-windows-msvc',
-    'macos-aarch64': 'aarch64-apple-darwin',
-    'macos-x86_64': 'x86_64-apple-darwin',
-    'linux-x86_64': 'x86_64-unknown-linux-gnu',
-    'linux-aarch64': 'aarch64-unknown-linux-gnu',
-  }[`${hostOs}-${hostArch}`];
-  const name = `cpython-${PYTHON.version}+${PYTHON.release}-${triple}-install_only_stripped.tar.gz`;
-  const base = `https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON.release}`;
-  const sums = await getText(`${base}/SHA256SUMS`);
-  const line = sums.split('\n').find((l) => l.trim().endsWith(name));
-  if (!line) throw new Error(`No checksum for ${name}`);
+async function fetchPython(work, pinned) {
+  const name = path.basename(decodeURIComponent(new URL(pinned.python.url).pathname));
   const archive = await download(
-    `${base}/${encodeURIComponent(name)}`,
+    pinned.python.url,
     path.join(cacheDir, name),
-    line.split(/\s+/)[0],
+    pinned.python.sha256,
   );
   const tmp = path.join(work, 'python');
   await extract(archive, tmp);
@@ -123,14 +186,12 @@ async function fetchPython(work) {
   };
 }
 
-async function fetchZig(work) {
-  const index = JSON.parse(await getText('https://ziglang.org/download/index.json'));
-  const entry = index[ZIG.version]?.[`${hostArch}-${hostOs}`];
-  if (!entry) throw new Error(`No Zig ${ZIG.version} build for ${hostArch}-${hostOs}`);
+async function fetchZig(work, pinned) {
+  const name = path.basename(new URL(pinned.zig.url).pathname);
   const archive = await download(
-    entry.tarball,
-    path.join(cacheDir, path.basename(entry.tarball)),
-    entry.shasum,
+    pinned.zig.url,
+    path.join(cacheDir, name),
+    pinned.zig.sha256,
   );
   const tmp = path.join(work, 'zig');
   await extract(archive, tmp);
@@ -162,16 +223,10 @@ async function fetchZig(work) {
   ];
 }
 
-async function fetchJava(work) {
-  const apiOs = { windows: 'windows', macos: 'mac', linux: 'linux' }[hostOs];
-  const apiArch = { x86_64: 'x64', aarch64: 'aarch64' }[hostArch];
-  const url = `https://api.adoptium.net/v3/assets/feature_releases/${JAVA.feature}/ga?os=${apiOs}&architecture=${apiArch}&image_type=jdk&jvm_impl=hotspot&vendor=eclipse&page_size=1&sort_order=DESC`;
-  const [release] = JSON.parse(await getText(url));
-  const pkg = release?.binaries?.[0]?.package;
-  if (!pkg) throw new Error(`No Temurin ${JAVA.feature} JDK for ${apiOs}/${apiArch}`);
-  const { major, minor, security } = release.version_data;
-  const version = `${major}.${minor}.${security}`;
-  const archive = await download(pkg.link, path.join(cacheDir, pkg.name), pkg.checksum);
+async function fetchJava(work, pinned) {
+  const name = path.basename(new URL(pinned.java.url).pathname);
+  const version = JAVA.version;
+  const archive = await download(pinned.java.url, path.join(cacheDir, name), pinned.java.sha256);
   const tmp = path.join(work, 'jdk');
   await extract(archive, tmp);
   let home = await onlyChild(tmp);
@@ -257,10 +312,17 @@ async function main() {
   for (const d of ['python', 'zig', 'java'])
     await rm(path.join(outDir, d), { recursive: true, force: true });
   await rm(path.join(outDir, 'manifest.json'), { force: true });
+  const targetKey = `${hostOs}-${hostArch}`;
+  const pinned = PINNED_RUNTIMES[targetKey];
+  if (!pinned) throw new Error(`No pinned runtimes for ${targetKey}`);
   const work = path.join(os.tmpdir(), `platform-runtimes-${process.pid}`);
   await mkdir(work, { recursive: true });
   try {
-    const runtimes = [await fetchPython(work), ...(await fetchZig(work)), await fetchJava(work)];
+    const runtimes = [
+      await fetchPython(work, pinned),
+      ...(await fetchZig(work, pinned)),
+      await fetchJava(work, pinned),
+    ];
     for (const d of ['python', 'zig', 'java']) await dropDanglingLinks(path.join(outDir, d));
     const manifest = {
       schemaVersion: 1,
