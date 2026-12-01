@@ -324,7 +324,7 @@ fn runtimes_remove(
 }
 
 #[tauri::command]
-fn run_custom(
+async fn run_custom(
     language: String,
     source: String,
     stdin: String,
@@ -352,7 +352,9 @@ fn run_custom(
     };
     let root = manager.root.join("runner");
     std::fs::create_dir_all(&root).map_err(|e| format!("IO: {e}"))?;
-    Ok(runner::run_tests(&spec, &rt, &root))
+    tauri::async_runtime::spawn_blocking(move || runner::run_tests(&spec, &rt, &root))
+        .await
+        .map_err(|e| format!("Runner task failed: {e}"))
 }
 
 #[tauri::command]

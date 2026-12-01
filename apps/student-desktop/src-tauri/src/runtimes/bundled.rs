@@ -172,8 +172,7 @@ int main(void) { int a, b; if (scanf("%d %d", &a, &b) != 2) return 1; printf("%d
             ),
             (
                 "CPP",
-                r#"#include <iostream>
-#include <vector>
+                r#"#include <bits/stdc++.h>
 int main() { int a, b; std::cin >> a >> b; std::vector<int> v{a, b}; std::cout << v[0] + v[1] << std::endl; }
 "#,
             ),

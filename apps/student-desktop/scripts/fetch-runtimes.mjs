@@ -198,6 +198,56 @@ async function fetchZig(work, pinned) {
   const root = await onlyChild(tmp);
   await rm(path.join(root, 'doc'), { recursive: true, force: true });
   await cp(root, path.join(outDir, 'zig'), { recursive: true, verbatimSymlinks: true });
+  // Zig's libc++ does not ship GNU's <bits/stdc++.h>, which students commonly include.
+  const shimDir = path.join(outDir, 'zig', 'shim', 'bits');
+  await mkdir(shimDir, { recursive: true });
+  await writeFile(
+    path.join(shimDir, 'stdc++.h'),
+    `#pragma once
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cassert>
+#include <cctype>
+#include <cerrno>
+#include <cfloat>
+#include <climits>
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <exception>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <queue>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stack>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+`,
+  );
   const zig = `{runtime}${sep}zig${exe}`;
   const env = { ZIG_GLOBAL_CACHE_DIR: `{cache}${sep}zig` };
   const linkMath = hostOs === 'linux' ? ['-lm'] : [];
@@ -216,7 +266,18 @@ async function fetchZig(work, pinned) {
       version: ZIG.version,
       dir: 'zig',
       sourceFile: 'main.cpp',
-      compile: [zig, 'c++', '-std=c++17', '-O2', '-o', '{exe}', '{src}', ...linkMath],
+      compile: [
+        zig,
+        'c++',
+        '-std=c++17',
+        '-O2',
+        '-isystem',
+        `{runtime}${sep}shim`,
+        '-o',
+        '{exe}',
+        '{src}',
+        ...linkMath,
+      ],
       run: ['{exe}'],
       env,
     },

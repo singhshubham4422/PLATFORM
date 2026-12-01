@@ -310,43 +310,35 @@ mod probe {
         );
         let out = r.tests[0].stdout.clone().unwrap_or_default();
         assert!(
-            !out.contains("ZIG_GLOBAL_CACHE_DIR=C:\\shared\\zig"),
-            "shared global cache still visible: {out}"
+            !out.contains("ZIG_GLOBAL_CACHE_DIR"),
+            "ZIG_GLOBAL_CACHE_DIR must not be passed to the run step: {out}"
         );
         assert!(
-            !out.contains("ZIG_LOCAL_CACHE_DIR=C:\\shared\\zig"),
-            "local cache still shared: {out}"
-        );
-        assert!(
-            out.contains("zig-local") && out.contains("zig-global"),
-            "Zig caches not isolated to work dir: {out}"
+            !out.contains("ZIG_LOCAL_CACHE_DIR"),
+            "ZIG_LOCAL_CACHE_DIR must not be passed to the run step: {out}"
         );
     }
 
     #[test]
-    fn student_can_write_only_a_disposable_per_run_zig_cache() {
+    fn compile_step_isolates_zig_caches_per_run() {
         let mut rt = runtime("runner_probe.exe", &["cache-poison"]);
+        rt.compile = Some(vec![rt.run[0].clone(), "cache-poison".into()]);
         rt.env = vec![("ZIG_GLOBAL_CACHE_DIR".into(), r"C:\shared\zig".into())];
         let work = tempfile::tempdir().unwrap();
 
+        let exe = std::path::Path::new(&rt.path).join(if cfg!(windows) {
+            "runner_probe.exe"
+        } else {
+            "runner_probe"
+        });
         for _ in 0..2 {
-            let r = run_tests(
-                &spec(
-                    vec![case("cache", "", "clean", false)],
-                    Mode::Run,
-                    2000,
-                    256,
-                    64,
-                ),
-                &rt,
-                work.path(),
-            );
-            assert_eq!(r.tests[0].verdict, "ACCEPTED");
-            assert_eq!(
-                r.tests[0].stdout.as_deref().map(str::trim_end),
-                Some("clean")
-            );
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("cache-poison");
+            let run_dir = tempfile::tempdir_in(work.path()).unwrap();
+            minimal_env(&mut cmd, &rt, run_dir.path(), true);
+            let output = cmd.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "clean");
         }
-        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
     }
 }

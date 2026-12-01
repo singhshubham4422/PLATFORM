@@ -116,7 +116,7 @@ pub(crate) fn hide_console(command: &mut Command) {
     let _ = command;
 }
 
-fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path) {
+fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path, compile: bool) {
     command.env_clear();
     let runtime_bin = Path::new(&rt.path).join("bin");
     let mut paths = vec![runtime_bin];
@@ -152,9 +152,9 @@ fn minimal_env(command: &mut Command, rt: &ResolvedRuntime, work: &Path) {
                 .filter(|(k, _)| k != "ZIG_GLOBAL_CACHE_DIR" && k != "ZIG_LOCAL_CACHE_DIR")
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-    // Zig's global cache is writable state too. Keep both caches inside this run's
-    // disposable work directory so later student runs cannot consume poisoned entries.
-    if rt.env.iter().any(|(k, _)| k.starts_with("ZIG_")) {
+    // Zig's caches are only needed during compilation; never expose them to the student run step,
+    // and keep compile-time caches inside this run's disposable work directory.
+    if compile && rt.env.iter().any(|(k, _)| k.starts_with("ZIG_")) {
         command
             .env("ZIG_GLOBAL_CACHE_DIR", work.join("zig-global"))
             .env("ZIG_LOCAL_CACHE_DIR", work.join("zig-local"));
@@ -194,7 +194,7 @@ fn execute(
     let mut cmd = Command::new(program);
     cmd.args(args);
     hide_console(&mut cmd);
-    minimal_env(&mut cmd, rt, work);
+    minimal_env(&mut cmd, rt, work, compile);
     #[cfg(unix)]
     limits_unix::set_limits(&mut cmd, cpu_time, mem_mb, rt.language == "JAVA", compile);
     let start = Instant::now();
