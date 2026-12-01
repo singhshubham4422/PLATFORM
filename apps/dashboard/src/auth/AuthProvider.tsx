@@ -31,9 +31,11 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
     let cancelled = false;
     let retryTimer: number | undefined;
 
+    let settled = false;
     const restore = async (attempt = 0) => {
       try {
         if (!(await service.hasSession())) {
+          settled = true;
           if (!cancelled) setState('signed_out');
           return;
         }
@@ -41,31 +43,54 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
         if (cancelled) return;
         if (!loaded || loaded.status === 'DISABLED') {
           await service.signOut();
+          settled = true;
           if (!cancelled) {
             setError('Account not active');
             setState('signed_out');
           }
           return;
         }
-        setProfile(loaded);
+        settled = true;
+        setProfile((prev) => (prev && prev.id === loaded.id && prev.status === loaded.status && prev.role === loaded.role ? prev : loaded));
         setState('active');
       } catch (err) {
         if (cancelled) return;
         const code = err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
+        if (code === 'PROFILE_FORBIDDEN') {
+          // 403 is a permission error, never a logout trigger.
+          settled = true;
+          setError('Permission denied while loading your profile.');
+          return;
+        }
         if (code === 'PROFILE_TRANSIENT' || err instanceof TypeError) {
           // Keep session on network/429/5xx; retry with exponential backoff + jitter.
           const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 500);
           retryTimer = window.setTimeout(() => void restore(attempt + 1), delay);
           return;
         }
+        settled = true;
         setState('signed_out');
       }
     };
 
     void restore(0);
+    const refreshOnResume = () => {
+      if (!settled) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void restore(0);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshOnResume();
+    };
+    window.addEventListener('online', refreshOnResume);
+    window.addEventListener('focus', refreshOnResume);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      window.removeEventListener('online', refreshOnResume);
+      window.removeEventListener('focus', refreshOnResume);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [service]);
 

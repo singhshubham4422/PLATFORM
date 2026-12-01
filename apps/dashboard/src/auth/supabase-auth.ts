@@ -26,10 +26,25 @@ export class SupabaseAuthService implements AuthService {
   }
 
   async loadProfile(): Promise<Profile | null> {
-    const user = await this.sb.auth.getUser();
+    let user = await this.sb.auth.getUser();
     if (user.error) {
       const status = (user.error as { status?: number }).status ?? 0;
-      if (status === 401 || status === 403) return null;
+      if (status === 401) {
+        const refreshed = await this.sb.auth.refreshSession();
+        if (refreshed.error) {
+          const rStatus = (refreshed.error as { status?: number }).status ?? 0;
+          if (rStatus === 0 || rStatus === 429 || rStatus >= 500) {
+            throw new ApiError(rStatus || 503, 'PROFILE_TRANSIENT', refreshed.error.message);
+          }
+          return null;
+        }
+        user = await this.sb.auth.getUser();
+      }
+    }
+    if (user.error) {
+      const status = (user.error as { status?: number }).status ?? 0;
+      if (status === 401) return null;
+      if (status === 403) throw new ApiError(403, 'PROFILE_FORBIDDEN', user.error.message);
       throw new ApiError(status || 503, 'PROFILE_TRANSIENT', user.error.message);
     }
     if (!user.data.user) return null;

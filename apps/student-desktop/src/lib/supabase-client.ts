@@ -101,12 +101,35 @@ export type ProfileLoadResult =
   | { status: 'transient_error'; reason: string };
 
 export async function loadProfileDetailed(sb: SupabaseClient = getSupabase()): Promise<ProfileLoadResult> {
-  const { data: auth, error: authErr } = await sb.auth.getUser();
+  let { data: auth, error: authErr } = await sb.auth.getUser();
   if (authErr) {
     const status = (authErr as { status?: number }).status ?? 0;
     const msg = authErr.message || 'Authentication check failed';
-    if (status === 401 || status === 403 || /invalid|revoked|not found|expired|jwt/i.test(msg)) {
-      if (!/network|fetch|timeout|failed to fetch/i.test(msg) && status !== 0) {
+    // 401 from an API: try one refresh and one retry before concluding the session is invalid.
+    if (status === 401) {
+      const { error: refreshErr } = await sb.auth.refreshSession();
+      if (refreshErr) {
+        const rStatus = (refreshErr as { status?: number }).status ?? 0;
+        const rMsg = refreshErr.message || msg;
+        if (rStatus === 0 || rStatus === 429 || rStatus >= 500 || /network|fetch|timeout|failed to fetch/i.test(rMsg)) {
+          return { status: 'transient_error', reason: rMsg };
+        }
+        return { status: 'invalid_session', reason: rMsg };
+      }
+      const retried = await sb.auth.getUser();
+      auth = retried.data;
+      authErr = retried.error;
+    }
+  }
+  if (authErr) {
+    const status = (authErr as { status?: number }).status ?? 0;
+    const msg = authErr.message || 'Authentication check failed';
+    // 403 is a permission error, never a logout trigger.
+    if (status === 403) {
+      return { status: 'transient_error', reason: msg };
+    }
+    if (status === 401 || /invalid|revoked|not found/i.test(msg)) {
+      if (!/network|fetch|timeout|failed to fetch/i.test(msg) && status !== 0 && status !== 429 && status < 500) {
         return { status: 'invalid_session', reason: msg };
       }
     }

@@ -61,12 +61,12 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
       }
       const profile = await loadProfile(sb);
       if (!profile || profile.status !== 'ACTIVE') {
-        await sb.auth.signOut();
+        await sb.auth.signOut({ scope: 'local' });
         setError('This account is not active. Contact your college administrator.');
         return;
       }
       if (profile.role !== 'STUDENT') {
-        await sb.auth.signOut();
+        await sb.auth.signOut({ scope: 'local' });
         setError('This app is for students. Teachers and administrators should use the web dashboard.');
         return;
       }
