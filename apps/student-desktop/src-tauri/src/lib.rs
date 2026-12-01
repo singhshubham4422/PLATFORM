@@ -41,6 +41,12 @@ fn set_active_user(
             if t.is_empty() {
                 return Err("INVALID_USER_ID: user_id cannot be empty".into());
             }
+            // Bind the claimed active user to the stored session so the webview cannot
+            // switch the local database owner to an arbitrary id without a matching
+            // credential. Mismatches are hard failures; an absent/unavailable session
+            // (memory-only platform, or not yet persisted) is accepted because there is
+            // nothing to contradict the claim.
+            bind_active_user_to_session(&t)?;
             Some(t)
         }
         None => None,
@@ -53,6 +59,36 @@ fn set_active_user(
         runs.cancel_all();
     }
     *guard = normalized;
+    Ok(())
+}
+
+/// Extracts the signed-in user id from the persisted auth-session entry. The webview stores
+/// the Supabase session (which carries `user.id`) inside a JSON bag keyed by the storage key,
+/// so scan both the outer object and any nested JSON string for a `user.id`.
+fn stored_session_user_id(raw_bag: &str) -> Option<String> {
+    let outer: serde_json::Value = serde_json::from_str(raw_bag).ok()?;
+    let mut candidates: Vec<serde_json::Value> = vec![outer.clone()];
+    if let serde_json::Value::Object(map) = &outer {
+        for v in map.values() {
+            if let serde_json::Value::String(inner) = v
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(inner)
+            {
+                candidates.push(parsed);
+            }
+        }
+    }
+    candidates
+        .iter()
+        .find_map(|v| v.get("user")?.get("id")?.as_str().map(str::to_owned))
+}
+
+fn bind_active_user_to_session(user_id: &str) -> CmdResult<()> {
+    if let Ok(Some(raw)) = load_session_from_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER)
+        && let Some(session_uid) = stored_session_user_id(&raw)
+        && session_uid != user_id
+    {
+        return Err("ACTIVE_USER_MISMATCH: stored session belongs to a different user".into());
+    }
     Ok(())
 }
 
@@ -830,8 +866,8 @@ impl KvBackend for KeyringKvBackend<'_> {
         }
     }
     fn set(&self, key: &str, val: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(self.service, key)
-            .map_err(|e| keyring_kv_message("store", e))?;
+        let entry =
+            keyring::Entry::new(self.service, key).map_err(|e| keyring_kv_message("store", e))?;
         entry
             .set_password(val)
             .map_err(|e| keyring_kv_message("store", e))
@@ -1240,5 +1276,21 @@ mod tests {
                 "unexpected keychain error: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn stored_session_user_id_reads_nested_and_flat_shapes() {
+        // supabase-js stores the session as a JSON string inside the bag under the storage key.
+        let nested = "{\"platform-student-auth\":\"{\\\"user\\\":{\\\"id\\\":\\\"user-a\\\"},\\\"refresh_token\\\":\\\"r\\\"}\"}";
+        assert_eq!(stored_session_user_id(nested).as_deref(), Some("user-a"));
+        // A flat object with a direct user.id also resolves.
+        assert_eq!(
+            stored_session_user_id("{\"user\":{\"id\":\"user-b\"}}").as_deref(),
+            Some("user-b")
+        );
+        // Missing/blank structures yield None rather than panicking.
+        assert_eq!(stored_session_user_id("{}"), None);
+        assert_eq!(stored_session_user_id("not json"), None);
+        assert_eq!(stored_session_user_id("{\"user\":{}}"), None);
     }
 }
