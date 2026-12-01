@@ -204,4 +204,30 @@ describe('offline sync engine', () => {
     expect(s.state).toBe('paused-auth');
     expect(calls).toEqual([]);
   });
+
+  it('fails closed when an expected user is set but the session carries no user id', async () => {
+    const { deps, calls } = setup({ due: [attempt('a1')] });
+    deps.expectedUserId = () => 'user-a';
+    // Session has a token but no user id: we cannot prove it belongs to 'user-a'.
+    deps.sb.auth.getSession = async () => ({ data: { session: { access_token: 't' } } });
+    const s = await new OfflineSync(deps).syncNow();
+    expect(s.state).toBe('paused-auth');
+    expect(calls).toEqual([]);
+  });
+
+  it('rejects and does not ack A when the active user switches to B mid-run', async () => {
+    let current = 'user-a';
+    const { deps, calls, upsert } = setup({ due: [attempt('a1', { userId: 'user-a' })] });
+    deps.expectedUserId = () => current;
+    deps.sb.auth.getSession = async () => ({ data: { session: { access_token: 't', user: { id: 'user-a' } } } });
+    // Simulate a user switch during the practice upsert await.
+    upsert.mockImplementation(async () => {
+      calls.push('upsert');
+      current = 'user-b';
+      return { data: null, error: null, status: 201 };
+    });
+    const s = await new OfflineSync(deps).syncNow();
+    expect(s.state).toBe('paused-auth');
+    expect(calls).not.toContain('ack:a1');
+  });
 });

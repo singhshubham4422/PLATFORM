@@ -149,6 +149,8 @@ export class OfflineSync {
   private interval: ReturnType<typeof setInterval> | null = null;
   private generation = 0;
   private abortController: AbortController | null = null;
+  /** The session user this run is bound to; checked before every write/ack. */
+  private boundUid: string | null = null;
   private listeners = new Set<(s: SyncStatus) => void>();
   status: SyncStatus = {
     state: 'idle',
@@ -178,6 +180,7 @@ export class OfflineSync {
     this.generation += 1;
     this.abortController?.abort();
     this.abortController = null;
+    this.boundUid = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.interval) clearInterval(this.interval);
@@ -197,6 +200,7 @@ export class OfflineSync {
       if (this.generation === gen) {
         this.running = null;
         this.abortController = null;
+        this.boundUid = null;
       }
     });
     return this.running;
@@ -205,6 +209,14 @@ export class OfflineSync {
   private ensureActive(gen: number, signal: AbortSignal) {
     if (gen !== this.generation || signal.aborted) {
       throw new SyncAuthError('SYNC_CANCELLED');
+    }
+    // Re-check user binding before every write/ack: if the ActiveUser switched since this
+    // run bound its session, stop so we never write or ack one user's data as another.
+    if (this.boundUid) {
+      const expectedNow = this.deps.expectedUserId?.() ?? null;
+      if (expectedNow && expectedNow !== this.boundUid) {
+        throw new SyncAuthError('USER_MISMATCH');
+      }
     }
   }
 
@@ -248,14 +260,19 @@ export class OfflineSync {
       return this.status;
     }
     this.set({ state: 'syncing', lastError: null });
+    this.boundUid = null;
     try {
       const { data } = await this.deps.sb.auth.getSession();
       this.ensureActive(gen, signal);
       if (!data.session) throw new SyncAuthError('NOT_SIGNED_IN');
-      const expected = this.deps.expectedUserId?.();
-      if (expected && data.session.user?.id && data.session.user.id !== expected) {
+      const sessionUid = data.session.user?.id ?? null;
+      const expected = this.deps.expectedUserId?.() ?? null;
+      // Fail closed: when a specific user is expected, the session must carry that same id.
+      // Missing either side is rejected, never treated as a match.
+      if (expected && (!sessionUid || sessionUid !== expected)) {
         throw new SyncAuthError('USER_MISMATCH');
       }
+      this.boundUid = sessionUid;
       await this.registerDevice();
       this.ensureActive(gen, signal);
       await this.pushAttempts(gen, signal);
