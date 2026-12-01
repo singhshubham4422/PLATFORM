@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, ClipboardCheck, Code2, LogOut } from 'lucide-react';
 import { SupabaseLogin } from '../components/SupabaseLogin';
 import { SyncStatus } from '../components/SyncStatus';
@@ -12,6 +12,10 @@ import { getCursor, setActiveUser, setCursor } from '../lib/offline-store';
 import { setBrowserStoreUser } from '../lib/local-store';
 
 const PROFILE_CURSOR = 'profile:v1';
+// Sign-out must not hang on a slow network: bound the final sync so the session always drops.
+const LOGOUT_SYNC_TIMEOUT_MS = 5000;
+// How often the "reconnect to finish updating" screen retries automatically.
+const RECONNECT_RETRY_MS = 5000;
 
 type Section = 'platform' | 'assessments' | 'playground';
 
@@ -29,9 +33,107 @@ export const OfflineApp: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState('');
   const [configError, setConfigError] = useState('');
+  const [reconnecting, setReconnecting] = useState(false);
   const [section, setSection] = useState<Section>('platform');
   const sessionStart = useRef(0);
   const lastFocusRefresh = useRef(0);
+  // Guards against a late async result overwriting newer state or another user's state.
+  const restoreGen = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const clearRetry = useCallback(() => {
+    if (retryTimer.current) clearInterval(retryTimer.current);
+    retryTimer.current = null;
+  }, []);
+
+  // One restore routine, shared by first launch, the Retry button, regaining focus/online and
+  // the automatic reconnect retry. A generation guard makes a stale result a no-op.
+  const restore = useCallback(async (isRetry = false) => {
+    const gen = ++restoreGen.current;
+    const stale = () => gen !== restoreGen.current;
+    if (!isRetry) setLoading(true);
+    try {
+      const sb = getSupabase();
+      const stored = await inspectStoredSession(sb);
+      if (stale()) return;
+      if (stored.kind === 'no_session') {
+        await setActiveUser(null);
+        setBrowserStoreUser(null);
+        setSyncExpectedUser(null);
+        setReconnecting(false);
+        return;
+      }
+      if (stored.kind === 'revoked') {
+        await setActiveUser(null);
+        setBrowserStoreUser(null);
+        setSyncExpectedUser(null);
+        await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+        setReconnecting(false);
+        return;
+      }
+
+      const uid = stored.userId;
+      let hadProfile = false;
+      if (uid) {
+        await setActiveUser(uid);
+        setBrowserStoreUser(uid);
+        setSyncExpectedUser(uid);
+        if (stale()) return;
+        const cached = JSON.parse(
+          (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
+        ) as StudentProfile | null;
+        if (stale()) return;
+        // Restore the cached profile immediately if it matches the stored session so offline or
+        // slow startup never flashes the login screen or blocks access to downloaded courses.
+        if (cached?.id === uid && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
+          setProfile(cached);
+          setLoading(false);
+          setReconnecting(false);
+          hadProfile = true;
+        }
+      }
+
+      const res = await loadProfileDetailed(sb);
+      if (stale()) return;
+      if (res.status === 'ok') {
+        if (res.profile.status === 'ACTIVE' && res.profile.role === 'STUDENT') {
+          await setActiveUser(res.profile.id);
+          setBrowserStoreUser(res.profile.id);
+          setSyncExpectedUser(res.profile.id);
+          setProfile(res.profile);
+          setAuthError('');
+          setReconnecting(false);
+          hadProfile = true;
+          await setCursor(PROFILE_CURSOR, JSON.stringify(res.profile)).catch(() => undefined);
+        } else {
+          await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
+          await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+          setProfile(null);
+          setReconnecting(false);
+        }
+      } else if (res.status === 'invalid_session') {
+        // Server definitively rejected the session/account: sign out locally while keeping offline work.
+        await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
+        await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+        setProfile(null);
+        setReconnecting(false);
+      } else if (res.status === 'forbidden') {
+        setAuthError(res.reason || 'Permission denied while loading your profile.');
+      } else if (uid && !hadProfile) {
+        // Upgrade/offline case: the session is valid for uid but the cached profile was quarantined
+        // by the v5 migration and the network is unavailable. Show the "reconnect to finish
+        // updating" screen and retry — never fall back to the login form.
+        setReconnecting(true);
+        setAuthError('');
+      } else if (!hadProfile) {
+        setAuthError(res.reason || 'Could not reach the sign-in service.');
+      }
+    } catch (e) {
+      if (!stale()) setAuthError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (!stale()) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -42,87 +144,47 @@ export const OfflineApp: React.FC = () => {
       return;
     }
     const sb = getSupabase();
+    const signedOut = async () => {
+      // Persist buffered activity for its owner BEFORE dropping the identity/session, so no
+      // events are lost and nothing is written under a different user.
+      await flushActivity().catch(() => undefined);
+      setActivityIdentity(null);
+      getOfflineSync().cancel();
+      setSyncExpectedUser(null);
+      await setActiveUser(null).catch(() => undefined);
+      setBrowserStoreUser(null);
+      setProfile(null);
+      setAuthError('');
+      setReconnecting(false);
+      clearRetry();
+    };
     const { data: authSub } = sb.auth.onAuthStateChange((event) => {
-      if (event === 'SIGNED_OUT') {
-        setActivityIdentity(null);
-        getOfflineSync().cancel();
-        setSyncExpectedUser(null);
-        void setActiveUser(null).catch(() => undefined);
-        setBrowserStoreUser(null);
-        setProfile(null);
-        setAuthError('');
-      }
+      if (event === 'SIGNED_OUT') void signedOut();
     });
 
-    void (async () => {
-      try {
-        const stored = await inspectStoredSession(sb);
-        if (stored.kind === 'no_session') {
-          await setActiveUser(null);
-          setBrowserStoreUser(null);
-          setSyncExpectedUser(null);
-          return;
-        }
-        if (stored.kind === 'revoked') {
-          await setActiveUser(null);
-          setBrowserStoreUser(null);
-          setSyncExpectedUser(null);
-          await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
-          return;
-        }
-
-        const uid = stored.userId;
-        if (uid) {
-          await setActiveUser(uid);
-          setBrowserStoreUser(uid);
-          setSyncExpectedUser(uid);
-          const cached = JSON.parse(
-            (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
-          ) as StudentProfile | null;
-          // Restore cached profile immediately if it matches the stored session so offline or slow
-          // startup never flashes the login screen or blocks access to downloaded courses.
-          if (cached?.id === uid && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
-            setProfile(cached);
-            setLoading(false);
-          }
-        }
-
-        const res = await loadProfileDetailed(sb);
-        if (res.status === 'ok') {
-          if (res.profile.status === 'ACTIVE' && res.profile.role === 'STUDENT') {
-            await setActiveUser(res.profile.id);
-            setBrowserStoreUser(res.profile.id);
-            setSyncExpectedUser(res.profile.id);
-            setProfile(res.profile);
-            setAuthError('');
-            await setCursor(PROFILE_CURSOR, JSON.stringify(res.profile)).catch(() => undefined);
-          } else {
-            await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
-            await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
-            setProfile(null);
-          }
-        } else if (res.status === 'invalid_session') {
-          // Server definitively rejected the session/account: sign out locally while keeping offline work.
-          await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
-          await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
-          setProfile(null);
-        } else if (res.status === 'forbidden') {
-          setAuthError(res.reason || 'Permission denied while loading your profile.');
-        } else if (!uid) {
-          setAuthError(res.reason || 'Could not reach the sign-in service.');
-        }
-        // On transient_error with cached profile, keep the cached signed-in profile.
-      } catch (e) {
-        setAuthError(e instanceof Error ? e.message : String(e));
-      } finally {
-        setLoading(false);
-      }
-    })();
+    void restore();
 
     return () => {
       authSub.subscription.unsubscribe();
+      clearRetry();
     };
-  }, []);
+  }, [restore, clearRetry]);
+
+  // While the reconnect screen is shown (session known, profile not loaded), retry automatically
+  // and again whenever connectivity returns, so "reconnect once" usually completes on its own.
+  useEffect(() => {
+    if (!reconnecting) {
+      clearRetry();
+      return;
+    }
+    retryTimer.current = setInterval(() => void restore(true), RECONNECT_RETRY_MS);
+    const onOnline = () => void restore(true);
+    window.addEventListener('online', onOnline);
+    return () => {
+      clearRetry();
+      window.removeEventListener('online', onOnline);
+    };
+  }, [reconnecting, restore, clearRetry]);
 
   useEffect(() => {
     if (!profile) return;
@@ -169,7 +231,11 @@ export const OfflineApp: React.FC = () => {
     }
     queueActivity('session_ended', {}, { durationMs: Date.now() - sessionStart.current });
     await flushActivity().catch(() => undefined);
-    await sync.syncNow().catch(() => undefined);
+    // Bound the final sync so a slow network cannot block sign-out.
+    await Promise.race([
+      sync.syncNow().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, LOGOUT_SYNC_TIMEOUT_MS)),
+    ]);
     setActivityIdentity(null);
     sync.cancel();
     setSyncExpectedUser(null);
@@ -180,6 +246,7 @@ export const OfflineApp: React.FC = () => {
       .auth.signOut({ scope: 'local' })
       .catch(() => undefined);
     setProfile(null);
+    setReconnecting(false);
   }
 
   if (configError) {
@@ -198,13 +265,31 @@ export const OfflineApp: React.FC = () => {
       </div>
     );
   }
+  if (reconnecting && !profile) {
+    // Signed in (a valid session exists for a known user) but the profile could not be loaded yet —
+    // typically an upgraded install starting offline. Never show the login form here.
+    return (
+      <div className="loading-screen">
+        <span className="brand-mark">P</span>
+        <p role="status">Signed in. Reconnect once to finish updating your workspace.</p>
+        <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <button className="btn btn-primary" onClick={() => void restore(true)}>
+            Retry
+          </button>
+          <button className="btn" onClick={() => void logout()}>
+            Sign out
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!profile && authError) {
     return (
       <div className="loading-screen">
         <span className="brand-mark">P</span>
         <p role="alert">{authError}</p>
         <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-          <button className="btn btn-primary" onClick={() => window.location.reload()}>
+          <button className="btn btn-primary" onClick={() => void restore(true)}>
             Retry
           </button>
           <button className="btn" onClick={() => void logout()}>
