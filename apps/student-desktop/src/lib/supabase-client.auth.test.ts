@@ -65,8 +65,7 @@ describe('real auth-js client offline launch & error classification', () => {
     expect(saved).not.toBeNull();
   });
 
-  it('treats expired token + refresh_token_not_found as revoked', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it('treats expired token + refresh_token_not_found as revoked', async () => {    vi.useFakeTimers({ shouldAdvanceTime: true });
     const baseMs = Date.UTC(2026, 11, 1, 10, 0, 0);
     vi.setSystemTime(baseMs);
     const expSec = Math.floor(baseMs / 1000) + 3600;
@@ -107,6 +106,54 @@ describe('real auth-js client offline launch & error classification', () => {
       },
     });
 
+    const state = await inspectStoredSession(sb, storage, 5000);
+    expect(state.kind).toBe('revoked');
+  });
+
+  it('does not leave an already-used refresh token in signed-in limbo: no recoverable session means revoked', async () => {
+    const baseMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+    const expSec = Math.floor(baseMs / 1000) + 3600;
+
+    let saved: string | null = JSON.stringify({
+      [AUTH_STORAGE_KEY]: JSON.stringify({
+        access_token: makeJwt('user-1', expSec),
+        refresh_token: 'rt-used',
+        expires_in: 3600,
+        expires_at: expSec,
+        token_type: 'bearer',
+        user: { id: 'user-1', email: 's@college.edu' },
+      }),
+    });
+    const storage = createKeychainStorage({
+      load: async () => saved,
+      save: async (v) => void (saved = v),
+      clear: async () => void (saved = null),
+    });
+
+    // Expired access token forces a refresh; the server rejects the rotated refresh token.
+    vi.spyOn(Date, 'now').mockReturnValue(baseMs + 2 * 3600 * 1000);
+    const fakeFetch: typeof fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error_code: 'refresh_token_already_used', msg: 'Invalid Refresh Token: Already Used' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const sb = createClient('https://example.supabase.co', 'anon-key', {
+      global: { fetch: fakeFetch },
+      auth: {
+        storage,
+        storageKey: AUTH_STORAGE_KEY,
+        persistSession: true,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+
+    // reload_storage must resolve to a definitive outcome: with no sibling-written session
+    // left in the store, an already-used token whose access token lapsed is genuinely dead.
+    // (A recovered rotation is proven at the classifier layer; auth-js's commit guard owns
+    // the live cross-process pickup before this surface.) Never park the user in limbo.
     const state = await inspectStoredSession(sb, storage, 5000);
     expect(state.kind).toBe('revoked');
   });

@@ -3,7 +3,13 @@
 // localStorage inside Tauri. Outside Tauri (tests, browser preview) an in-memory store is used.
 import { createClient, type SupportedStorage, type SupabaseClient } from '@supabase/supabase-js';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { classifyAuthError, withTimeout, type StoredSessionState } from '@platform/auth-classifier';
+import {
+  classifyAuthError,
+  decideAlreadyUsedOutcome,
+  withTimeout,
+  type ReloadedSession,
+  type StoredSessionState,
+} from '@platform/auth-classifier';
 import { offlineConfig } from './offline-config';
 
 type Bag = Record<string, string>;
@@ -149,14 +155,18 @@ export async function inspectStoredSession(
   timeoutMs = 5000,
 ): Promise<StoredSessionState> {
   let rawUserId: string | null = null;
+  let rawRefreshToken: string | null = null;
   if (storage) {
     try {
       const raw = await storage.getItem(AUTH_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as { user?: { id?: string } } | null;
+        const parsed = JSON.parse(raw) as
+          | { refresh_token?: string; user?: { id?: string } }
+          | null;
         if (typeof parsed?.user?.id === 'string' && parsed.user.id.length > 0) {
           rawUserId = parsed.user.id;
         }
+        if (typeof parsed?.refresh_token === 'string') rawRefreshToken = parsed.refresh_token;
       }
     } catch (e) {
       // Keychain read/parse error: do not treat as signed out.
@@ -168,6 +178,41 @@ export async function inspectStoredSession(
     }
   }
 
+  // Refresh-token reuse: reload the shared store before deciding. A sibling tab/process
+  // may have rotated and saved a new session, in which case retry once to pick it up.
+  const resolveAlreadyUsed = async (reason: string): Promise<StoredSessionState> => {
+    let snap: ReloadedSession | null = null;
+    let snapUserId: string | null = null;
+    if (storage) {
+      try {
+        const raw = await storage.getItem(AUTH_STORAGE_KEY);
+        if (raw) {
+          const s = JSON.parse(raw) as
+            | { refresh_token?: string; expires_at?: number; user?: { id?: string } }
+            | null;
+          snap = {
+            refreshToken: typeof s?.refresh_token === 'string' ? s.refresh_token : null,
+            expiresAt: typeof s?.expires_at === 'number' ? s.expires_at : null,
+          };
+          if (typeof s?.user?.id === 'string' && s.user.id.length > 0) snapUserId = s.user.id;
+        }
+      } catch {
+        snap = null;
+      }
+    }
+    const outcome = decideAlreadyUsedOutcome(rawRefreshToken, snap, Date.now());
+    if (outcome === 'revoked') return { kind: 'revoked', reason };
+    if (outcome === 'recovered') {
+      const retry = await withTimeout(sb.auth.getSession(), timeoutMs);
+      if (!retry.timedOut && !('error' in retry) && retry.value.data.session?.user?.id) {
+        return { kind: 'valid', userId: retry.value.data.session.user.id };
+      }
+    }
+    const userId = snapUserId ?? rawUserId ?? '';
+    if (!userId) return { kind: 'no_session' };
+    return { kind: 'refresh_failed_transient', userId, reason };
+  };
+
   const raced = await withTimeout(sb.auth.getSession(), timeoutMs);
   if (raced.timedOut) {
     if (rawUserId) {
@@ -177,8 +222,10 @@ export async function inspectStoredSession(
   }
   if ('error' in raced) {
     const kind = classifyAuthError(raced.error);
+    const reason = raced.error instanceof Error ? raced.error.message : String(raced.error);
+    if (kind === 'reload_storage') return resolveAlreadyUsed(reason);
     if (kind === 'invalid_session') {
-      return { kind: 'revoked', reason: raced.error instanceof Error ? raced.error.message : String(raced.error) };
+      return { kind: 'revoked', reason };
     }
     if (rawUserId) {
       return { kind: 'refresh_failed_transient', userId: rawUserId, reason: String(raced.error) };
@@ -192,6 +239,7 @@ export async function inspectStoredSession(
   }
   if (error) {
     const kind = classifyAuthError(error);
+    if (kind === 'reload_storage') return resolveAlreadyUsed(error.message || 'Refresh token already used');
     if (kind === 'invalid_session') {
       return { kind: 'revoked', reason: error.message || 'Session revoked' };
     }
