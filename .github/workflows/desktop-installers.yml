@@ -94,6 +94,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf apps/student-desktop/target/debug/runtimes apps/student-desktop/target/release/runtimes
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            cmd //c "attrib -R apps\\student-desktop\\src-tauri\\runtimes\\* /S" || true
+          fi
           cargo test --manifest-path apps/student-desktop/Cargo.toml --lib bundled_toolchains --no-run --message-format=json > "$RUNNER_TEMP/cargo-test.json"
           BIN="$(node -e "const fs=require('fs');const p=process.env.RUNNER_TEMP+'/cargo-test.json';let bin='';for(const l of fs.readFileSync(p,'utf8').trim().split(/\r?\n/)){try{const m=JSON.parse(l);if(m.reason==='compiler-artifact'&&m.profile?.test&&m.executable){bin=m.executable;}}catch{}}if(!bin)process.exit(1);console.log(bin);")"
           echo "BUNDLED_TEST_BIN=$BIN" >> "$GITHUB_ENV"
