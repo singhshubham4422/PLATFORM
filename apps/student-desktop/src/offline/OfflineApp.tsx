@@ -117,7 +117,7 @@ export const OfflineApp: React.FC = () => {
 
   async function logout() {
     const sync = getOfflineSync();
-    if (sync.pendingCount() > 0) {
+    if (sync.status.pendingSubmissions + sync.status.pendingBatches > 0) {
       const confirmed = window.confirm(
         'You have unsynced work on this device. Signing out now will try to sync first, but if offline your unsynced work stays on this device. Sign out anyway?',
       );

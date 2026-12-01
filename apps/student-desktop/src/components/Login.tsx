@@ -148,7 +148,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess }) => {
             </div>
           )}
 
-          {info && mode === 'otp' && (
+          {info && (
             <div className="inline-banner" role="status" style={{ marginBottom: 14 }}>
               {info}
             </div>
