@@ -787,16 +787,20 @@ const CREDENTIAL_SERVICE: &str = "com.platform.student";
 #[cfg(target_os = "windows")]
 const CREDENTIAL_USER: &str = "auth-session";
 
+#[cfg(any(target_os = "windows", test))]
 const CREDENTIAL_CHUNK_CHARS: usize = 900;
 
+#[cfg(target_os = "windows")]
 static KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KvError {
     NoEntry,
     Other(String),
 }
 
+#[cfg(any(target_os = "windows", test))]
 trait KvBackend {
     fn get(&self, key: &str) -> Result<String, KvError>;
     fn set(&self, key: &str, val: &str) -> Result<(), String>;
@@ -841,6 +845,7 @@ impl KvBackend for WindowsKeyringBackend<'_> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     let rest = val.strip_prefix("v2:")?;
     let (gen_str, count_str) = rest.split_once(':')?;
@@ -849,6 +854,7 @@ fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     Some((generation, count))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn parse_v3_header(val: &str) -> Option<(u64, usize, usize, &str)> {
     let rest = val.strip_prefix("v3:")?;
     let mut parts = rest.splitn(4, ':');
@@ -862,6 +868,7 @@ fn parse_v3_header(val: &str) -> Option<(u64, usize, usize, &str)> {
     Some((generation, count, byte_len, checksum))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn cleanup_old_chunks_with(backend: &dyn KvBackend, user: &str, old_header: Option<&str>) {
     let Some(header) = old_header else {
         return;
@@ -884,6 +891,7 @@ fn cleanup_old_chunks_with(backend: &dyn KvBackend, user: &str, old_header: Opti
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn store_session_with(backend: &dyn KvBackend, user: &str, session: &str) -> Result<(), String> {
     // Windows Credential Manager caps CredentialBlobSize at 2560 bytes (1280 UTF-16 chars).
     // Only NoEntry may mean "no prior header"; any other read error aborts so we never overwrite live chunks.
@@ -954,6 +962,7 @@ fn store_session_with(backend: &dyn KvBackend, user: &str, session: &str) -> Res
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn load_session_with(backend: &dyn KvBackend, user: &str) -> Result<Option<String>, String> {
     let val = match backend.get(user) {
         Ok(session) => session,
@@ -1014,6 +1023,7 @@ fn load_session_with(backend: &dyn KvBackend, user: &str) -> Result<Option<Strin
     Ok(Some(out))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn delete_session_with(backend: &dyn KvBackend, user: &str) -> Result<(), String> {
     let existing = match backend.get(user) {
         Ok(h) => Some(h),
