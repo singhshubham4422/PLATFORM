@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { SupabaseDataSource } from './data/supabase-source';
 import { SupabaseAuthService } from './auth/supabase-auth';
+import { DASHBOARD_AUTH_STORAGE_KEY } from './auth/storage-key';
 import type { DataSource } from './data/source';
 import type { AuthService } from './auth/types';
 
@@ -36,7 +37,7 @@ export async function createRuntime(env: DashboardEnv = import.meta.env): Promis
   const functionsUrl = env.VITE_FUNCTIONS_URL || `${url.replace(/\/$/, '')}/functions/v1`;
   const sb = createClient(url, anonKey, {
     auth: {
-      storageKey: 'platform-dashboard-auth',
+      storageKey: DASHBOARD_AUTH_STORAGE_KEY,
       persistSession: true,
       autoRefreshToken: true,
       detectSessionInUrl: false,

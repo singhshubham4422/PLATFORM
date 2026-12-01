@@ -3,18 +3,25 @@ import { classifyAuthError, classifyOtpSendError, withTimeout } from '@platform/
 import type { Profile } from '../data/types';
 import { ApiError } from '../data/source';
 import type { AuthService } from './types';
+import { DASHBOARD_AUTH_STORAGE_KEY } from './storage-key';
 
 function hasLocalStoredSession(): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
+    // The dashboard client persists under DASHBOARD_AUTH_STORAGE_KEY; also accept the
+    // default sb-*-auth-token key shape for any client created without that option.
+    const keys: string[] = [DASHBOARD_AUTH_STORAGE_KEY];
     for (let i = 0; i < window.localStorage.length; i++) {
       const k = window.localStorage.key(i);
-      if (k && k.startsWith('sb-') && k.endsWith('-auth-token')) {
-        const raw = window.localStorage.getItem(k);
-        if (raw) {
-          const parsed = JSON.parse(raw) as { user?: { id?: string } } | null;
-          if (parsed?.user?.id) return true;
-        }
+      if (k && k !== DASHBOARD_AUTH_STORAGE_KEY && k.startsWith('sb-') && k.endsWith('-auth-token')) {
+        keys.push(k);
+      }
+    }
+    for (const k of keys) {
+      const raw = window.localStorage.getItem(k);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { user?: { id?: string } } | null;
+        if (parsed?.user?.id) return true;
       }
     }
   } catch {
