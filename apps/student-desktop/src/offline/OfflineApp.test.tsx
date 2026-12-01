@@ -165,4 +165,22 @@ describe('OfflineApp sign-out', () => {
     expect(order.indexOf('flush')).toBeLessThan(order.indexOf('active:null'));
     expect(syncEngine.cancel).toHaveBeenCalled();
   });
+
+  it('ignores a restore that resolves after SIGNED_OUT (no cross-user state)', async () => {
+    let resolveInspect!: (v: unknown) => void;
+    mocks.inspectStoredSession.mockImplementation(
+      () => new Promise((r) => { resolveInspect = r; }),
+    );
+    mocks.loadProfileDetailed.mockResolvedValue({ status: 'ok', profile: PROFILE });
+
+    render(<OfflineApp />);
+    await waitFor(() => expect(authCallback).not.toBeNull());
+    // The user is signed out while the restore is still waiting on the session check.
+    authCallback!('SIGNED_OUT');
+    // The stale restore now resolves with the previous user; it must not open the workspace.
+    resolveInspect({ kind: 'valid', userId: 'u1' });
+
+    await screen.findByLabelText(/College e-mail address/i);
+    expect(screen.queryByRole('button', { name: /Sign out/i })).toBeNull();
+  });
 });

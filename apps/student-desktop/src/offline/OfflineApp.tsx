@@ -145,6 +145,9 @@ export const OfflineApp: React.FC = () => {
     }
     const sb = getSupabase();
     const signedOut = async () => {
+      // Bump the generation first so any in-flight restore can never repopulate state after
+      // sign-out (which could show another user's data on this shared PC).
+      restoreGen.current++;
       // Persist buffered activity for its owner BEFORE dropping the identity/session, so no
       // events are lost and nothing is written under a different user.
       await flushActivity().catch(() => undefined);
@@ -156,6 +159,7 @@ export const OfflineApp: React.FC = () => {
       setProfile(null);
       setAuthError('');
       setReconnecting(false);
+      setLoading(false);
       clearRetry();
     };
     const { data: authSub } = sb.auth.onAuthStateChange((event) => {
@@ -222,6 +226,8 @@ export const OfflineApp: React.FC = () => {
   }, [profile]);
 
   async function logout() {
+    // Invalidate any in-flight restore so a late result cannot reopen the workspace after sign-out.
+    restoreGen.current++;
     const sync = getOfflineSync();
     if (sync.status.pendingSubmissions + sync.status.pendingBatches > 0) {
       const confirmed = window.confirm(
@@ -303,6 +309,8 @@ export const OfflineApp: React.FC = () => {
     return (
       <SupabaseLogin
         onSuccess={async (p) => {
+          // A completed sign-in is a new user epoch: discard any stale restore result.
+          restoreGen.current++;
           await setActiveUser(p.id);
           setBrowserStoreUser(p.id);
           setSyncExpectedUser(p.id);
