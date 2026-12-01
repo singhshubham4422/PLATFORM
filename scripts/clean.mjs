@@ -5,12 +5,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 for (const t of [
-  'apps/api/dist',
-  'apps/web/.next',
-  'apps/web/test-results',
-  'apps/web/playwright-report',
+  'apps/dashboard/dist',
   'apps/student-desktop/dist',
-  'apps/student-desktop/src-tauri/target',
+  'apps/student-desktop/target',
 ]) {
   rmSync(join(root, t), { recursive: true, force: true });
   console.log(`removed ${t}`);
