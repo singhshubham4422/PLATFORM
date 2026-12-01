@@ -214,6 +214,7 @@ jobs:
             exit 1
           fi
           echo 'Testing installed deb runtimes through the app sandboxed runner.'
+          if [ -d apps/student-desktop/target/debug/runtimes ]; then chmod -R u+w apps/student-desktop/target/debug/runtimes; fi
           PLATFORM_TEST_RUNTIMES_DIR="$RT" cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
       - name: Verify installed Windows NSIS runtimes
         if: runner.os == 'Windows'
@@ -326,6 +327,7 @@ jobs:
           test "$(env -i HOME="$TMP/home" PATH="" "$TMP/cpp_bin")" = "cpp-ok"
           env -i HOME="$TMP/home" PATH="" "$RT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
           test "$(env -i HOME="$TMP/home" PATH="" "$RT/java/bin/java" -cp "$TMP" Main)" = "java-ok"
+          if [ -d apps/student-desktop/target/debug/runtimes ]; then chmod -R u+w apps/student-desktop/target/debug/runtimes; fi
           PLATFORM_TEST_RUNTIMES_DIR="$RT" cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
       - name: Collect installers
         shell: bash

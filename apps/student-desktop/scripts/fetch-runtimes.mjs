@@ -392,7 +392,10 @@ async function main() {
       ...(await fetchZig(work, pinned)),
       await fetchJava(work, pinned),
     ];
-    for (const d of ['python', 'zig', 'java']) await dropDanglingLinks(path.join(outDir, d));
+    for (const d of ['python', 'zig', 'java']) {
+      await dropDanglingLinks(path.join(outDir, d));
+      if (!win) execFileSync('chmod', ['-R', 'u+w', path.join(outDir, d)]);
+    }
     const manifest = {
       schemaVersion: 1,
       os: hostOs,
