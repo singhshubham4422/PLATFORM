@@ -25,7 +25,7 @@ const Playground = lazy(() =>
 );
 
 declare const __APP_VERSION__: string | undefined;
-const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.4.0';
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.5.0';
 
 /** Offline-first shell (VITE_OFFLINE_FIRST=1): Supabase sign-in, Platform, and the sync engine. */
 export const OfflineApp: React.FC = () => {
