@@ -175,19 +175,23 @@ jobs:
           APPIMAGE_BIN="$TMP/appimage/squashfs-root/AppRun"
           test -x "$APPIMAGE_BIN"
           echo 'Smoke starting AppImage under xvfb.'
+          trap - ERR
           set +e
           timeout 20s xvfb-run -a "$APPIMAGE_BIN" >/dev/null 2>&1
           APPIMAGE_STATUS=$?
           set -e
+          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
           if [ "$APPIMAGE_STATUS" -ne 0 ] && [ "$APPIMAGE_STATUS" -ne 124 ]; then exit "$APPIMAGE_STATUS"; fi
           DEB_PACKAGE="$(dpkg-deb -f apps/student-desktop/target/release/bundle/deb/*.deb Package)"
           DEB_BIN="$(dpkg -L "$DEB_PACKAGE" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')"
           test -n "$DEB_BIN"
           echo 'Smoke starting installed deb under xvfb.'
+          trap - ERR
           set +e
           timeout 20s xvfb-run -a "$DEB_BIN" >/dev/null 2>&1
           DEB_STATUS=$?
           set -e
+          trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
           if [ "$DEB_STATUS" -ne 0 ] && [ "$DEB_STATUS" -ne 124 ]; then exit "$DEB_STATUS"; fi
       - name: Collect installers
         shell: bash
