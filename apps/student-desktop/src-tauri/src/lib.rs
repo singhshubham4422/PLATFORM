@@ -911,7 +911,11 @@ fn keyring_kv_message(context: &str, e: keyring::Error) -> String {
     match e {
         keyring::Error::NoStorageAccess(_)
         | keyring::Error::PlatformFailure(_)
-        | keyring::Error::Invalid(..) => format!("Secure credential storage unavailable: {e}"),
+        | keyring::Error::Invalid(..)
+        | keyring::Error::NoDefaultStore
+        | keyring::Error::NotSupportedByStore(_) => {
+            format!("Secure credential storage unavailable: {e}")
+        }
         _ => format!("Could not {context} secure credentials: {e}"),
     }
 }
@@ -1336,6 +1340,20 @@ mod tests {
                 e.to_lowercase().contains("unavailable"),
                 "unexpected keychain error: {e}"
             ),
+        }
+    }
+
+    #[test]
+    fn keyring_unavailable_variants_say_unavailable() {
+        for e in [
+            keyring::Error::NoDefaultStore,
+            keyring::Error::NotSupportedByStore("no secret service".into()),
+        ] {
+            let msg = keyring_kv_message("read", e);
+            assert!(
+                msg.to_lowercase().contains("unavailable"),
+                "expected an unavailable message, got {msg}"
+            );
         }
     }
 
