@@ -228,6 +228,27 @@ test('submit-assessment-attempts verifies signatures, hashes and attempts limits
   assert.deepEqual(duplicate, { accepted: [], duplicates: [ATTEMPT], rejected: [] });
 });
 
+test('submit-assessment-attempts enforces owner binding when a client sends userId', async () => {
+  const db = state();
+  db.assessments[0].status = 'SCHEDULED';
+  const pair = await packKeys();
+  db.devices[0].public_key = pair.publicKeyB64;
+  const client = fakeClient(db);
+  const base = { request: request(), env: env('x'), createClient: client, packFormat, now: () => new Date('2026-11-26T10:30:00.000Z') };
+
+  // A client that sends its own userId (old server ignored the field) still succeeds.
+  const good = await signedAttempt(db, pair.seedB64);
+  const matching = await submitAssessmentAttempts({ ...base, body: { attempts: [{ ...good, userId: USER }] } });
+  assert.deepEqual(matching, { accepted: [ATTEMPT], duplicates: [], rejected: [] });
+
+  // A client claiming another student's id is rejected before anything is signed in under it.
+  const stolen = { ...good, attemptId: '8a9b0c1d-2e3f-4a5b-8c6d-7e8f9a0b1c2d', userId: '99999999-9999-4999-8999-999999999999' };
+  stolen.signature = await packFormat.signDetached(new TextEncoder().encode(canonicalAttemptJson(stolen)), pair.seedB64);
+  const res = await submitAssessmentAttempts({ ...base, body: { attempts: [stolen] } });
+  assert.deepEqual(res.rejected, [{ id: stolen.attemptId, error: 'OWNER_MISMATCH' }]);
+  assert.equal(db.submissions.length, 1);
+});
+
 test('submit-assessment-attempts labels late attempts and queues high-stakes re-checks', async () => {
   const db = state();
   db.assessments[0].status = 'SCHEDULED';
