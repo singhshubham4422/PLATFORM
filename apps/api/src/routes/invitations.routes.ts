@@ -232,6 +232,9 @@ export async function invitationRoutes(app: FastifyInstance) {
           `INSERT INTO users (id, organization_id, first_name, last_name, email, role, status) VALUES ($1,$2,$3,$4,lower($5),$6,'ACTIVE')`,
           [userId, invitation.organization_id, body.data.firstName.trim(), body.data.lastName.trim(), invitation.email, invitation.role],
         );
+        if (body.data.password) {
+          await tx.query(`INSERT INTO credentials (user_id, password_hash) VALUES ($1, $2)`, [userId, await hashPassword(body.data.password)]);
+        }
         await tx.query(`UPDATE invitations SET status = 'ACCEPTED' WHERE id = $1`, [invitation.id]);
         return { userId, email: invitation.email, role: invitation.role, organizationId: invitation.organization_id };
       });

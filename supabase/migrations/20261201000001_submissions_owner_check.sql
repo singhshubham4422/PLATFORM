@@ -31,12 +31,14 @@ BEGIN
   END IF;
   NEW.organization_id := org_id;
   NEW.received_at := now();
-  NEW.late_status := NULL;
-  NEW.recheck_status := 'NOT_REQUIRED';
-  NEW.recheck_verdict := NULL;
-  NEW.recheck_passed := NULL;
-  NEW.recheck_total := NULL;
-  NEW.recheck_at := NULL;
+  IF caller_role <> 'service_role' THEN
+    NEW.late_status := NULL;
+    NEW.recheck_status := 'NOT_REQUIRED';
+    NEW.recheck_verdict := NULL;
+    NEW.recheck_passed := NULL;
+    NEW.recheck_total := NULL;
+    NEW.recheck_at := NULL;
+  END IF;
   IF NEW.assessment_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM public.assessments a
     WHERE a.id = NEW.assessment_id AND a.course_id = NEW.course_id AND NEW.question_id = ANY(a.question_ids)

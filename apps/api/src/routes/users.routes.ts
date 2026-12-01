@@ -11,6 +11,7 @@ import {
   teacherSectionMemberships,
 } from '../db/schema/index.js';
 import { hashPassword, UserRole } from '../lib/auth.js';
+import { withScopedTx } from '../lib/scoped-sql.js';
 import { Errors } from '../lib/errors.js';
 import {
   authenticate,
@@ -301,6 +302,12 @@ export async function userRoutes(app: FastifyInstance) {
       };
 
       await db.insert(users).values(newUser);
+      if (typeof body.password === 'string' && body.password.trim().length > 0) {
+        const pwHash = await hashPassword(body.password);
+        await withScopedTx({ systemContext: 'AUTH' }, async (tx) => {
+          await tx.query(`INSERT INTO credentials (user_id, password_hash) VALUES ($1, $2)`, [newUser.id, pwHash]);
+        });
+      }
 
       return reply.status(201).send({
         ...newUser,
