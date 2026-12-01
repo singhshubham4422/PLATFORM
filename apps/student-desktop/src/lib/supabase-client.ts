@@ -3,6 +3,7 @@
 // localStorage inside Tauri. Outside Tauri (tests, browser preview) an in-memory store is used.
 import { createClient, type SupportedStorage, type SupabaseClient } from '@supabase/supabase-js';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { classifyAuthError, withTimeout, type StoredSessionState } from '@platform/auth-classifier';
 import { offlineConfig } from './offline-config';
 
 type Bag = Record<string, string>;
@@ -110,15 +111,19 @@ export function createKeychainStorage(backend?: {
 }
 
 let client: SupabaseClient | null = null;
+let authStorage: SupportedStorage | null = null;
+
+export const AUTH_STORAGE_KEY = 'platform-student-auth';
 
 /** Lazily created; never constructed when offline-first mode is off. */
 export function getSupabase(): SupabaseClient {
   if (client) return client;
   const cfg = offlineConfig();
+  authStorage = createKeychainStorage();
   client = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
     auth: {
-      storage: createKeychainStorage(),
-      storageKey: 'platform-student-auth',
+      storage: authStorage,
+      storageKey: AUTH_STORAGE_KEY,
       persistSession: true,
       autoRefreshToken: true,
       detectSessionInUrl: false,
@@ -128,8 +133,77 @@ export function getSupabase(): SupabaseClient {
 }
 
 /** For tests only. */
-export function setSupabaseForTests(c: SupabaseClient | null): void {
+export function setSupabaseForTests(c: SupabaseClient | null, storage?: SupportedStorage | null): void {
   client = c;
+  authStorage = storage ?? null;
+}
+
+/**
+ * Reads the raw stored session from storage without triggering a network refresh,
+ * then checks getSession() with a timeout. Distinguishes no_session / valid /
+ * refresh_failed_transient / revoked so expired-token offline launches never flash login.
+ */
+export async function inspectStoredSession(
+  sb: SupabaseClient = getSupabase(),
+  storage: SupportedStorage | null = authStorage,
+  timeoutMs = 5000,
+): Promise<StoredSessionState> {
+  let rawUserId: string | null = null;
+  if (storage) {
+    try {
+      const raw = await storage.getItem(AUTH_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { user?: { id?: string } } | null;
+        if (typeof parsed?.user?.id === 'string' && parsed.user.id.length > 0) {
+          rawUserId = parsed.user.id;
+        }
+      }
+    } catch (e) {
+      // Keychain read/parse error: do not treat as signed out.
+      return {
+        kind: 'refresh_failed_transient',
+        userId: '',
+        reason: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
+
+  const raced = await withTimeout(sb.auth.getSession(), timeoutMs);
+  if (raced.timedOut) {
+    if (rawUserId) {
+      return { kind: 'refresh_failed_transient', userId: rawUserId, reason: 'Session check timed out' };
+    }
+    return { kind: 'no_session' };
+  }
+  if ('error' in raced) {
+    const kind = classifyAuthError(raced.error);
+    if (kind === 'invalid_session') {
+      return { kind: 'revoked', reason: raced.error instanceof Error ? raced.error.message : String(raced.error) };
+    }
+    if (rawUserId) {
+      return { kind: 'refresh_failed_transient', userId: rawUserId, reason: String(raced.error) };
+    }
+    return { kind: 'no_session' };
+  }
+
+  const { data, error } = raced.value;
+  if (data.session?.user?.id) {
+    return { kind: 'valid', userId: data.session.user.id };
+  }
+  if (error) {
+    const kind = classifyAuthError(error);
+    if (kind === 'invalid_session') {
+      return { kind: 'revoked', reason: error.message || 'Session revoked' };
+    }
+    if (rawUserId) {
+      return { kind: 'refresh_failed_transient', userId: rawUserId, reason: error.message || 'Refresh failed' };
+    }
+    return { kind: 'no_session' };
+  }
+  if (rawUserId) {
+    return { kind: 'refresh_failed_transient', userId: rawUserId, reason: 'Session unavailable' };
+  }
+  return { kind: 'no_session' };
 }
 
 export interface StudentProfile {
@@ -144,57 +218,126 @@ export interface StudentProfile {
 export type ProfileLoadResult =
   | { status: 'ok'; profile: StudentProfile }
   | { status: 'invalid_session'; reason: string }
+  | { status: 'forbidden'; reason: string }
   | { status: 'transient_error'; reason: string };
 
-export async function loadProfileDetailed(sb: SupabaseClient = getSupabase()): Promise<ProfileLoadResult> {
-  let { data: auth, error: authErr } = await sb.auth.getUser();
+async function fetchProfileRow(sb: SupabaseClient, userId: string) {
+  return sb
+    .from('profiles')
+    .select('id,email,full_name,role,organization_id,status')
+    .eq('id', userId)
+    .maybeSingle();
+}
+
+export async function loadProfileDetailed(
+  sb: SupabaseClient = getSupabase(),
+  timeoutMs = 5000,
+): Promise<ProfileLoadResult> {
+  const userRace = await withTimeout(sb.auth.getUser(), timeoutMs);
+  if (userRace.timedOut) {
+    return { status: 'transient_error', reason: 'Timed out checking session' };
+  }
+  if ('error' in userRace) {
+    const kind = classifyAuthError(userRace.error);
+    return kind === 'invalid_session'
+      ? { status: 'invalid_session', reason: String(userRace.error) }
+      : { status: 'transient_error', reason: String(userRace.error) };
+  }
+  let { data: auth, error: authErr } = userRace.value;
+
   if (authErr) {
-    const status = (authErr as { status?: number }).status ?? 0;
-    const msg = authErr.message || 'Authentication check failed';
-    // 401 from an API: try one refresh and one retry before concluding the session is invalid.
-    if (status === 401) {
-      const { error: refreshErr } = await sb.auth.refreshSession();
+    const kind = classifyAuthError(authErr);
+    if (kind === 'invalid_session') {
+      const refreshRace = await withTimeout(sb.auth.refreshSession(), timeoutMs);
+      if (refreshRace.timedOut) {
+        return { status: 'transient_error', reason: 'Timed out refreshing session' };
+      }
+      if ('error' in refreshRace) {
+        return { status: 'transient_error', reason: String(refreshRace.error) };
+      }
+      const { error: refreshErr } = refreshRace.value;
       if (refreshErr) {
-        const rStatus = (refreshErr as { status?: number }).status ?? 0;
-        const rMsg = refreshErr.message || msg;
-        if (rStatus === 0 || rStatus === 429 || rStatus >= 500 || /network|fetch|timeout|failed to fetch/i.test(rMsg)) {
-          return { status: 'transient_error', reason: rMsg };
-        }
-        return { status: 'invalid_session', reason: rMsg };
+        const rKind = classifyAuthError(refreshErr);
+        return rKind === 'invalid_session'
+          ? { status: 'invalid_session', reason: refreshErr.message || 'Session expired' }
+          : { status: 'transient_error', reason: refreshErr.message || 'Refresh failed' };
       }
-      const retried = await sb.auth.getUser();
-      auth = retried.data;
-      authErr = retried.error;
+      const retried = await withTimeout(sb.auth.getUser(), timeoutMs);
+      if (retried.timedOut) {
+        return { status: 'transient_error', reason: 'Timed out checking session' };
+      }
+      if ('error' in retried) {
+        return { status: 'transient_error', reason: String(retried.error) };
+      }
+      auth = retried.value.data;
+      authErr = retried.value.error;
     }
   }
+
   if (authErr) {
-    const status = (authErr as { status?: number }).status ?? 0;
-    const msg = authErr.message || 'Authentication check failed';
-    // 403 is a permission error, never a logout trigger.
-    if (status === 403) {
-      return { status: 'transient_error', reason: msg };
+    const kind = classifyAuthError(authErr);
+    if (kind === 'invalid_session') {
+      return { status: 'invalid_session', reason: authErr.message || 'Invalid session' };
     }
-    if (status === 401 || /invalid|revoked|not found/i.test(msg)) {
-      if (!/network|fetch|timeout|failed to fetch/i.test(msg) && status !== 0 && status !== 429 && status < 500) {
-        return { status: 'invalid_session', reason: msg };
-      }
+    if (kind === 'forbidden') {
+      return { status: 'forbidden', reason: authErr.message || 'Permission denied' };
     }
-    return { status: 'transient_error', reason: msg };
+    return { status: 'transient_error', reason: authErr.message || 'Authentication check failed' };
   }
+
   if (!auth.user) {
     return { status: 'invalid_session', reason: 'No active user session' };
   }
-  const { data, error } = await sb
-    .from('profiles')
-    .select('id,email,full_name,role,organization_id,status')
-    .eq('id', auth.user.id)
-    .maybeSingle();
+
+  let profRace = await withTimeout(Promise.resolve(fetchProfileRow(sb, auth.user.id)), timeoutMs);
+  if (profRace.timedOut) {
+    return { status: 'transient_error', reason: 'Timed out loading profile' };
+  }
+  if ('error' in profRace) {
+    return { status: 'transient_error', reason: String(profRace.error) };
+  }
+  let { data, error } = profRace.value;
+
+  if (error && classifyAuthError(error) === 'refresh_and_retry') {
+    const refreshRace = await withTimeout(sb.auth.refreshSession(), timeoutMs);
+    if (refreshRace.timedOut) {
+      return { status: 'transient_error', reason: 'Timed out refreshing session' };
+    }
+    if (!('error' in refreshRace) && !refreshRace.value.error) {
+      profRace = await withTimeout(Promise.resolve(fetchProfileRow(sb, auth.user.id)), timeoutMs);
+      if (profRace.timedOut) {
+        return { status: 'transient_error', reason: 'Timed out loading profile' };
+      }
+      if (!('error' in profRace)) {
+        data = profRace.value.data;
+        error = profRace.value.error;
+      }
+    }
+  }
+
   if (error) {
+    const kind = classifyAuthError(error);
+    if (kind === 'forbidden') {
+      return { status: 'forbidden', reason: error.message };
+    }
+    if (kind === 'invalid_session') {
+      return { status: 'invalid_session', reason: error.message };
+    }
     return { status: 'transient_error', reason: error.message };
   }
+
   if (!data) {
-    return { status: 'invalid_session', reason: 'Profile not found' };
+    // Confirm once before concluding the profile is genuinely absent.
+    const confirmRace = await withTimeout(Promise.resolve(fetchProfileRow(sb, auth.user.id)), timeoutMs);
+    if (confirmRace.timedOut || 'error' in confirmRace || confirmRace.value.error) {
+      return { status: 'transient_error', reason: 'Could not verify profile' };
+    }
+    if (!confirmRace.value.data) {
+      return { status: 'invalid_session', reason: 'Profile not found' };
+    }
+    data = confirmRace.value.data;
   }
+
   return {
     status: 'ok',
     profile: {

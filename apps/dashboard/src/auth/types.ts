@@ -6,6 +6,7 @@ export interface AuthService {
   loadProfile(): Promise<Profile | null>;
   signOut(): Promise<void>;
   hasSession(): Promise<boolean>;
+  onAuthStateChange?(callback: (event: string) => void): () => void;
 }
 
 export const GENERIC_OTP_MESSAGE = 'If this email is registered, a code has been sent';

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, Lock, Mail } from 'lucide-react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { getSupabase, loadProfile, type StudentProfile } from '../lib/supabase-client';
+import { classifyOtpSendError } from '@platform/auth-classifier';
+import { getSupabase, loadProfileDetailed, type StudentProfile } from '../lib/supabase-client';
 
 // One message whether or not the address is registered, so the form reveals no accounts.
 export const GENERIC_SENT = 'If this e-mail is registered, a sign-in code has been sent.';
@@ -21,6 +22,7 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [resendIn, setResendIn] = useState(0);
+  const [profileRetry, setProfileRetry] = useState(false);
 
   useEffect(() => {
     if (resendIn <= 0) return;
@@ -33,9 +35,13 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
   async function sendOtp(sb: SupabaseClient) {
     // Errors such as "user not found" are deliberately not shown (no account enumeration).
     const { error: sendError } = await sb.auth.signInWithOtp({ email: email.trim(), options: { shouldCreateUser: false } });
-    // Connection problems say nothing about whether an account exists, so they can be shown.
-    if (sendError?.name === 'AuthRetryableFetchError' && !sendError.status) {
+    const kind = classifyOtpSendError(sendError);
+    if (kind === 'connection_error') {
       setError('Could not reach the sign-in service. Check your connection and try again.');
+      return false;
+    }
+    if (kind === 'rate_limited_or_server') {
+      setError('Please try again shortly.');
       return false;
     }
     setSent(true);
@@ -44,12 +50,44 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
     return true;
   }
 
+  async function loadAndFinish(sb: SupabaseClient) {
+    const res = await loadProfileDetailed(sb);
+    if (res.status === 'transient_error') {
+      setProfileRetry(true);
+      setError('Signed in, but could not load your profile. Check your connection and try again.');
+      return;
+    }
+    if (res.status === 'forbidden') {
+      setProfileRetry(true);
+      setError('Permission denied while loading your profile.');
+      return;
+    }
+    if (res.status === 'invalid_session' || res.profile.status !== 'ACTIVE') {
+      setProfileRetry(false);
+      await sb.auth.signOut({ scope: 'local' });
+      setError('This account is not active. Contact your college administrator.');
+      return;
+    }
+    if (res.profile.role !== 'STUDENT') {
+      setProfileRetry(false);
+      await sb.auth.signOut({ scope: 'local' });
+      setError('This app is for students. Teachers and administrators should use the web dashboard.');
+      return;
+    }
+    setProfileRetry(false);
+    onSuccess(res.profile);
+  }
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     setBusy(true);
     const sb = client ?? getSupabase();
     try {
+      if (profileRetry) {
+        await loadAndFinish(sb);
+        return;
+      }
       if (!sent) {
         await sendOtp(sb);
         return;
@@ -59,26 +97,10 @@ export const SupabaseLogin: React.FC<Props> = ({ onSuccess, client }) => {
         setError('That code is not valid or has expired. Request a new one.');
         return;
       }
-      const profile = await loadProfile(sb);
-      if (!profile || profile.status !== 'ACTIVE') {
-        await sb.auth.signOut({ scope: 'local' });
-        setError('This account is not active. Contact your college administrator.');
-        return;
-      }
-      if (profile.role !== 'STUDENT') {
-        await sb.auth.signOut({ scope: 'local' });
-        setError('This app is for students. Teachers and administrators should use the web dashboard.');
-        return;
-      }
-      onSuccess(profile);
+      await loadAndFinish(sb);
     } catch (err) {
       console.error('[SupabaseLogin]', err);
-      const msg = err instanceof Error ? err.message : '';
-      if (msg && !/fetch|network|timeout|offline/i.test(msg)) {
-        setError(`Sign-in failed: ${msg}`);
-      } else {
-        setError('Could not reach the sign-in service. Check your connection and try again.');
-      }
+      setError('Could not reach the sign-in service. Check your connection and try again.');
     } finally {
       setBusy(false);
     }

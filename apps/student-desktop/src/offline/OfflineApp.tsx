@@ -4,7 +4,7 @@ import { SupabaseLogin } from '../components/SupabaseLogin';
 import { SyncStatus } from '../components/SyncStatus';
 import { AssessmentView } from '../platform/AssessmentView';
 import { PlatformHome } from '../platform/PlatformHome';
-import { getSupabase, loadProfileDetailed, type StudentProfile } from '../lib/supabase-client';
+import { getSupabase, inspectStoredSession, loadProfileDetailed, type StudentProfile } from '../lib/supabase-client';
 import { flushActivity, queueActivity, setActivityIdentity } from '../lib/activity-queue';
 import { getOfflineSync, setSyncExpectedUser } from '../lib/offline-runtime';
 import { offlineConfig } from '../lib/offline-config';
@@ -26,9 +26,11 @@ const APP_VERSION = '0.5.0';
 export const OfflineApp: React.FC = () => {
   const [profile, setProfile] = useState<StudentProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState('');
   const [configError, setConfigError] = useState('');
   const [section, setSection] = useState<Section>('platform');
   const sessionStart = useRef(0);
+  const lastFocusRefresh = useRef(0);
 
   useEffect(() => {
     try {
@@ -38,37 +40,60 @@ export const OfflineApp: React.FC = () => {
       setLoading(false);
       return;
     }
+    const sb = getSupabase();
+    const { data: authSub } = sb.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') {
+        setActivityIdentity(null);
+        getOfflineSync().cancel();
+        setSyncExpectedUser(null);
+        void setActiveUser(null).catch(() => undefined);
+        setBrowserStoreUser(null);
+        setProfile(null);
+        setAuthError('');
+      }
+    });
+
     void (async () => {
       try {
-        const sb = getSupabase();
-        const { data: sessionData } = await sb.auth.getSession();
-        const sessionUser = sessionData.session?.user;
-        if (!sessionUser) {
+        const stored = await inspectStoredSession(sb);
+        if (stored.kind === 'no_session') {
           await setActiveUser(null);
           setBrowserStoreUser(null);
           setSyncExpectedUser(null);
           return;
         }
-        await setActiveUser(sessionUser.id);
-        setBrowserStoreUser(sessionUser.id);
-        setSyncExpectedUser(sessionUser.id);
-        const cached = JSON.parse(
-          (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
-        ) as StudentProfile | null;
-        // Restore cached profile immediately if it matches the stored session so offline or slow
-        // startup never flashes the login screen or blocks access to downloaded courses.
-        if (cached?.id === sessionUser.id && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
-          setProfile(cached);
+        if (stored.kind === 'revoked') {
+          await setActiveUser(null);
+          setBrowserStoreUser(null);
+          setSyncExpectedUser(null);
+          await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+          return;
         }
 
-        if (!navigator.onLine) {
-          return;
+        const uid = stored.userId;
+        if (uid) {
+          await setActiveUser(uid);
+          setBrowserStoreUser(uid);
+          setSyncExpectedUser(uid);
+          const cached = JSON.parse(
+            (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
+          ) as StudentProfile | null;
+          // Restore cached profile immediately if it matches the stored session so offline or slow
+          // startup never flashes the login screen or blocks access to downloaded courses.
+          if (cached?.id === uid && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
+            setProfile(cached);
+            setLoading(false);
+          }
         }
 
         const res = await loadProfileDetailed(sb);
         if (res.status === 'ok') {
           if (res.profile.status === 'ACTIVE' && res.profile.role === 'STUDENT') {
+            await setActiveUser(res.profile.id);
+            setBrowserStoreUser(res.profile.id);
+            setSyncExpectedUser(res.profile.id);
             setProfile(res.profile);
+            setAuthError('');
             await setCursor(PROFILE_CURSOR, JSON.stringify(res.profile)).catch(() => undefined);
           } else {
             await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
@@ -80,14 +105,22 @@ export const OfflineApp: React.FC = () => {
           await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
           await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
           setProfile(null);
+        } else if (res.status === 'forbidden') {
+          setAuthError(res.reason || 'Permission denied while loading your profile.');
+        } else if (!uid) {
+          setAuthError(res.reason || 'Could not reach the sign-in service.');
         }
-        // On transient_error (network, 429, 5xx), keep the cached signed-in profile.
-      } catch {
-        // Keep any restored cached profile on unexpected transient errors.
+        // On transient_error with cached profile, keep the cached signed-in profile.
+      } catch (e) {
+        setAuthError(e instanceof Error ? e.message : String(e));
       } finally {
         setLoading(false);
       }
     })();
+
+    return () => {
+      authSub.subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -100,22 +133,26 @@ export const OfflineApp: React.FC = () => {
       queueActivity('session_ended', {}, { durationMs: Date.now() - sessionStart.current });
       void flushActivity();
     };
-    const refreshIfOnline = () => {
-      if (!navigator.onLine) return;
+    const refreshIfOnline = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastFocusRefresh.current < 30_000) return;
+      lastFocusRefresh.current = now;
       void getSupabase().auth.startAutoRefresh();
       void getSupabase().auth.getSession().catch(() => undefined);
     };
+    const onOnline = () => refreshIfOnline(true);
+    const onFocus = () => refreshIfOnline(false);
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') refreshIfOnline();
+      if (document.visibilityState === 'visible') refreshIfOnline(false);
     };
     window.addEventListener('beforeunload', end);
-    window.addEventListener('online', refreshIfOnline);
-    window.addEventListener('focus', refreshIfOnline);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('beforeunload', end);
-      window.removeEventListener('online', refreshIfOnline);
-      window.removeEventListener('focus', refreshIfOnline);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
       stop();
     };
@@ -157,6 +194,22 @@ export const OfflineApp: React.FC = () => {
       <div className="loading-screen">
         <span className="brand-mark">P</span>
         <p>Opening Student Workspace…</p>
+      </div>
+    );
+  }
+  if (!profile && authError) {
+    return (
+      <div className="loading-screen">
+        <span className="brand-mark">P</span>
+        <p role="alert">{authError}</p>
+        <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+          <button className="btn btn-primary" onClick={() => window.location.reload()}>
+            Retry
+          </button>
+          <button className="btn" onClick={() => void logout()}>
+            Sign out
+          </button>
+        </div>
       </div>
     );
   }

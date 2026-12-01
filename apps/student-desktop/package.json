@@ -18,6 +18,7 @@
     "runtimes:fetch": "node scripts/fetch-runtimes.mjs"
   },
   "dependencies": {
+    "@platform/auth-classifier": "workspace:*",
     "@platform/language-config": "workspace:*",
     "@monaco-editor/react": "4.7.0",
     "@supabase/supabase-js": "2.119.2",

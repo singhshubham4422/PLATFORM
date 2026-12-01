@@ -44,12 +44,34 @@ export function homeFor(role: Role): string {
 }
 
 function App() {
-  const { state, profile } = useAuth();
+  const { state, profile, error, retryRestore, signOut } = useAuth();
 
   if (state === 'loading') {
     return (
       <div className="auth-screen" role="status" aria-busy="true">
         <p className="muted">Opening your workspace…</p>
+      </div>
+    );
+  }
+  if (state === 'reconnecting' || state === 'forbidden') {
+    return (
+      <div className="auth-screen" role="status">
+        <div className="card" style={{ maxWidth: 420, padding: 24 }}>
+          <h2 style={{ marginTop: 0 }}>
+            {state === 'reconnecting' ? 'Reconnecting…' : 'Unable to load profile'}
+          </h2>
+          <p className="muted">
+            {error ?? 'Waiting for connection to restore your session.'}
+          </p>
+          <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+            <button className="btn btn-primary" onClick={retryRestore}>
+              Retry
+            </button>
+            <button className="btn" onClick={() => void signOut()}>
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

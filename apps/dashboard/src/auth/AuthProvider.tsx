@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Profile } from '../data/types';
 import { GENERIC_OTP_MESSAGE, type AuthService } from './types';
 
-type AuthState = 'loading' | 'signed_out' | 'active';
+type AuthState = 'loading' | 'reconnecting' | 'forbidden' | 'signed_out' | 'active';
 
 interface AuthContextValue {
   state: AuthState;
@@ -14,6 +14,7 @@ interface AuthContextValue {
   signIn(email: string): Promise<boolean>;
   verify(email: string, token: string): Promise<void>;
   signOut(): Promise<void>;
+  retryRestore(): void;
   clearMessages(): void;
 }
 
@@ -26,12 +27,16 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [restoreSeq, setRestoreSeq] = useState(0);
+  const lastFocusRefresh = useRef(0);
+
+  const retryRestore = useCallback(() => setRestoreSeq((n) => n + 1), []);
 
   useEffect(() => {
     let cancelled = false;
     let retryTimer: number | undefined;
-
     let settled = false;
+
     const restore = async (attempt = 0) => {
       try {
         if (!(await service.hasSession())) {
@@ -51,48 +56,61 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
           return;
         }
         settled = true;
+        setError(null);
         setProfile((prev) => (prev && prev.id === loaded.id && prev.status === loaded.status && prev.role === loaded.role ? prev : loaded));
         setState('active');
       } catch (err) {
         if (cancelled) return;
         const code = err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
         if (code === 'PROFILE_FORBIDDEN') {
-          // 403 is a permission error, never a logout trigger.
           settled = true;
           setError('Permission denied while loading your profile.');
+          setState('forbidden');
           return;
         }
-        if (code === 'PROFILE_TRANSIENT' || err instanceof TypeError) {
-          // Keep session on network/429/5xx; retry with exponential backoff + jitter.
-          const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 500);
-          retryTimer = window.setTimeout(() => void restore(attempt + 1), delay);
-          return;
-        }
-        settled = true;
-        setState('signed_out');
+        // Keep session on network/429/5xx or unknown transient error; retry with exponential backoff + jitter.
+        setState((prev) => (prev === 'active' ? 'active' : 'reconnecting'));
+        const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 500);
+        retryTimer = window.setTimeout(() => void restore(attempt + 1), delay);
       }
     };
 
     void restore(0);
-    const refreshOnResume = () => {
-      if (!settled) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const unsubscribe = service.onAuthStateChange?.((event) => {
+      if (event === 'SIGNED_OUT') {
+        settled = true;
+        setProfile(null);
+        setState('signed_out');
+      }
+    });
+    const refreshOnResume = (force = false) => {
+      if (!settled && !force) return;
+      const now = Date.now();
+      if (!force && now - lastFocusRefresh.current < 30_000) return;
+      lastFocusRefresh.current = now;
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
       void restore(0);
     };
+    const onOnline = () => refreshOnResume(true);
+    const onFocus = () => refreshOnResume(false);
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') refreshOnResume();
+      if (document.visibilityState === 'visible') refreshOnResume(false);
     };
-    window.addEventListener('online', refreshOnResume);
-    window.addEventListener('focus', refreshOnResume);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
+      unsubscribe?.();
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
-      window.removeEventListener('online', refreshOnResume);
-      window.removeEventListener('focus', refreshOnResume);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [service]);
+  }, [service, restoreSeq]);
 
   const signIn = useCallback(
     async (email: string): Promise<boolean> => {
@@ -104,11 +122,13 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
         setMessage(GENERIC_OTP_MESSAGE);
         return true;
       } catch (err) {
-        const isConn =
-          (err instanceof Error && 'code' in err && (err as { code?: string }).code === 'CONNECTION_ERROR') ||
-          (err instanceof TypeError);
-        if (isConn) {
+        const code = err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
+        if (code === 'CONNECTION_ERROR' || err instanceof TypeError) {
           setError('Could not reach the sign-in service. Check your connection and try again.');
+          return false;
+        }
+        if (code === 'RATE_LIMITED') {
+          setError('Please try again shortly.');
           return false;
         }
         // Deliberately generic: an unknown address and other non-network errors look the same.
@@ -127,6 +147,12 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
       setError(null);
       try {
         await service.verifyOtp(email, token);
+      } catch {
+        setError('That code is not valid');
+        setVerifying(false);
+        return;
+      }
+      try {
         const loaded = await service.loadProfile();
         if (!loaded || loaded.status === 'DISABLED') {
           await service.signOut();
@@ -137,8 +163,17 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
         setProfile(loaded);
         setMessage(null);
         setState('active');
-      } catch {
-        setError('That code is not valid');
+      } catch (err) {
+        const code = err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
+        if (code === 'PROFILE_FORBIDDEN') {
+          setError('Permission denied while loading your profile.');
+          setState('forbidden');
+        } else {
+          // Keep the session and enter reconnecting state so it restores automatically.
+          setError('Signed in, but could not load your profile. Retrying…');
+          setState('reconnecting');
+          setRestoreSeq((n) => n + 1);
+        }
       } finally {
         setVerifying(false);
       }
@@ -160,8 +195,8 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
   }, []);
 
   const value = useMemo<AuthContextValue>(
-    () => ({ state, profile, message, error, sending, verifying, signIn, verify, signOut, clearMessages }),
-    [state, profile, message, error, sending, verifying, signIn, verify, signOut, clearMessages],
+    () => ({ state, profile, message, error, sending, verifying, signIn, verify, signOut, retryRestore, clearMessages }),
+    [state, profile, message, error, sending, verifying, signIn, verify, signOut, retryRestore, clearMessages],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

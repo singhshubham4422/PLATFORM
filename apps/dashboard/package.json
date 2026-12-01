@@ -17,6 +17,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@platform/auth-classifier": "workspace:*",
     "@platform/language-config": "workspace:*",
     "@supabase/supabase-js": "^2.58.0",
     "react": "19.1.10",

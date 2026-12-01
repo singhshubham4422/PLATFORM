@@ -262,6 +262,9 @@ importers:
 
   apps/dashboard:
     dependencies:
+      '@platform/auth-classifier':
+        specifier: workspace:*
+        version: link:../../packages/auth-classifier
       '@platform/language-config':
         specifier: workspace:*
         version: link:../../packages/language-config
@@ -320,6 +323,9 @@ importers:
       '@monaco-editor/react':
         specifier: 4.7.0
         version: 4.7.0(monaco-editor@0.52.2)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@platform/auth-classifier':
+        specifier: workspace:*
+        version: link:../../packages/auth-classifier
       '@platform/language-config':
         specifier: workspace:*
         version: link:../../packages/language-config
@@ -556,6 +562,8 @@ importers:
       oracledb:
         specifier: '=6.10.0'
         version: 6.10.0
+
+  packages/auth-classifier: {}
 
   packages/kpi-calc: {}
 
