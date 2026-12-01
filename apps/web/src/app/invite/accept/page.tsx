@@ -14,7 +14,6 @@ function AcceptInvitation() {
   const token = useSearchParams().get("token") ?? "";
   const [firstName, setFirstName] = React.useState("");
   const [lastName, setLastName] = React.useState("");
-  const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [done, setDone] = React.useState<{ role: string; email: string } | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -26,7 +25,7 @@ function AcceptInvitation() {
     try {
       const res = await backendRequest<{ role: string; email: string }>("/api/invitations/accept", {
         method: "POST",
-        body: JSON.stringify({ token, firstName, lastName, password: password || undefined }),
+        body: JSON.stringify({ token, firstName, lastName }),
       });
       setDone(res);
     } catch (err) {
@@ -46,9 +45,7 @@ function AcceptInvitation() {
           </CardTitle>
           <CardDescription>
             {done
-              ? done.role === "STUDENT"
-                ? "Install the PLATFORM student app and sign in with the code e-mailed to you once your college enrols you in a section."
-                : `Sign in as ${done.email} with the password you just set.`
+              ? `Open PLATFORM and request an email one-time code for ${done.email} to sign in.`
               : "Set up your PLATFORM account. The link works once and expires after 7 days."}
           </CardDescription>
         </CardHeader>
@@ -72,10 +69,6 @@ function AcceptInvitation() {
                   <Label htmlFor="inv-last">Last name</Label>
                   <Input id="inv-last" required value={lastName} onChange={(e) => setLastName(e.target.value)} autoComplete="family-name" />
                 </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="inv-pass">Password (staff accounts, min. 10 characters)</Label>
-                <Input id="inv-pass" type="password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
               </div>
               {error && <p role="alert" className="text-destructive text-sm">{error}</p>}
               <Button type="submit" className="w-full" disabled={busy}>

@@ -3,9 +3,8 @@ import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import { eq, and, isNull } from 'drizzle-orm';
 import { db } from '../db/connection.js';
-import { users, credentials, refreshSessions } from '../db/schema/index.js';
+import { users, refreshSessions } from '../db/schema/index.js';
 import {
-  hashPassword,
   verifyPassword,
   createAccessToken,
   generateRefreshToken,
@@ -271,35 +270,11 @@ export async function authRoutes(app: FastifyInstance) {
     });
   });
 
-  // POST /api/auth/change-password
-  app.post('/api/auth/change-password', { preHandler: [authenticate] }, async (request, reply) => {
-    const body = request.body as any;
-    if (!body?.oldPassword || !body?.newPassword) {
-      throw Errors.badRequest('Both old and new passwords are required');
-    }
-    if (typeof body.newPassword !== 'string' || body.newPassword.length < 6) {
-      throw Errors.badRequest('New password must be at least 6 characters');
-    }
-
-    const cred = await db.query.credentials.findFirst({
-      where: eq(credentials.userId, request.user!.userId),
+  // POST /api/auth/change-password (disabled: OTP-only authentication)
+  app.post('/api/auth/change-password', { preHandler: [authenticate] }, async (_request, reply) => {
+    return reply.status(410).send({
+      error: 'PASSWORD_LOGIN_DISABLED',
+      message: 'Password authentication is disabled. Sign in with an email one-time code.',
     });
-
-    if (!cred) {
-      throw Errors.notFound('Credentials not found');
-    }
-
-    const valid = await verifyPassword(cred.passwordHash, body.oldPassword);
-    if (!valid) {
-      throw Errors.badRequest('Incorrect current password');
-    }
-
-    const newHash = await hashPassword(body.newPassword);
-    await db
-      .update(credentials)
-      .set({ passwordHash: newHash, updatedAt: new Date() })
-      .where(eq(credentials.userId, request.user!.userId));
-
-    return reply.send({ success: true, message: 'Password updated successfully' });
   });
 }

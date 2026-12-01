@@ -93,7 +93,7 @@ describe("Web API transport & empty-body Content-Type guard", () => {
     expect(fetchMock.mock.calls[2]?.[0]).toContain("/api/sections/sec-1/students/bulk");
   });
 
-  it("excludes demo accounts and passwords whenever NODE_ENV is production", async () => {
+  it("disables demo accounts, passwords, and legacy password login in all environments", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS", "true");
@@ -103,9 +103,12 @@ describe("Web API transport & empty-body Content-Type guard", () => {
 
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "development");
-    vi.stubEnv("NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS", "");
+    vi.stubEnv("NEXT_PUBLIC_ENABLE_DEMO_ACCOUNTS", "true");
     const devAuth = await import("./auth.service");
-    expect(devAuth.SHOW_DEMO_ACCOUNTS).toBe(true);
-    expect(devAuth.DEMO_ACCOUNTS).toHaveLength(3);
+    expect(devAuth.SHOW_DEMO_ACCOUNTS).toBe(false);
+    expect(devAuth.DEMO_ACCOUNTS).toEqual([]);
+    await expect(devAuth.authService.login("user@example.com", "secret")).rejects.toThrow(
+      /Password login is disabled/i,
+    );
   });
 });
