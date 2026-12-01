@@ -7,9 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/offline-first' && github.ref != 'refs/heads/main' }}
+
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16.2
@@ -45,6 +50,22 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/student-desktop/target/
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('apps/student-desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ci-
+      - name: Security, leak and commit checks
+        env:
+          CI_COMMIT_BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+          CI_COMMIT_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-security-checks.mjs
       - name: Install Linux desktop check dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev
       - run: pnpm install --frozen-lockfile
@@ -70,6 +91,7 @@ jobs:
 
   browser-e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: checks
     services:
       postgres:
@@ -105,6 +127,22 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/student-desktop/target/
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('apps/student-desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ci-
+      - name: Security, leak and commit checks
+        env:
+          CI_COMMIT_BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+          CI_COMMIT_HEAD_SHA: ${{ github.sha }}
+        run: node scripts/ci-security-checks.mjs
       - run: pnpm install --frozen-lockfile
       - name: Prepare isolated E2E database
         run: pnpm db:migrate && pnpm db:seed:dev

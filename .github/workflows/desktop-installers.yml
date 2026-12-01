@@ -23,7 +23,7 @@ permissions:
 
 concurrency:
   group: desktop-installers-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build:
@@ -62,6 +62,21 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/student-desktop/target/
+          key: ${{ matrix.label }}-cargo-release-${{ hashFiles('apps/student-desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.label }}-cargo-release-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .local/runtime-cache
+          key: ${{ matrix.label }}-runtimes-${{ hashFiles('apps/student-desktop/scripts/fetch-runtimes.mjs') }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential curl file libssl-dev libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf xdg-utils rpm2cpio cpio xvfb
@@ -193,13 +208,134 @@ jobs:
           set -e
           trap 'status=$?; echo "Linux runtime verification failed at line ${LINENO}: ${BASH_COMMAND} (exit ${status})" >&2; exit "$status"' ERR
           if [ "$DEB_STATUS" -ne 0 ] && [ "$DEB_STATUS" -ne 124 ]; then exit "$DEB_STATUS"; fi
+          echo 'Verifying installed deb binary has no RPATH/RUNPATH from LD_LIBRARY_PATH.'
+          if readelf -d "$DEB_BIN" | grep -E 'RPATH|RUNPATH' | grep -q 'runtimes'; then
+            echo "Unexpected runtime RPATH/RUNPATH in $DEB_BIN" >&2
+            exit 1
+          fi
+          echo 'Testing installed deb runtimes through the app sandboxed runner.'
+          PLATFORM_TEST_RUNTIMES_DIR="$RT" cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
+      - name: Verify installed Windows NSIS runtimes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem apps/student-desktop/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer not found' }
+          $proc = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($proc.ExitCode)" }
+          $candidates = @(
+            (Join-Path $env:LOCALAPPDATA 'PLATFORM Student\runtimes'),
+            (Join-Path $env:ProgramFiles 'PLATFORM Student\runtimes')
+          )
+          $rt = $candidates | Where-Object { Test-Path (Join-Path $_ 'manifest.json') } | Select-Object -First 1
+          if (-not $rt) { throw "Installed Windows runtimes not found in $($candidates -join ', ')" }
+          Write-Host "Verified installed Windows runtimes at: $rt"
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lp-win-verify-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            @'
+          print("py-ok")
+          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'main.py')
+            @'
+          #include <stdio.h>
+          int main(void) { puts("c-ok"); return 0; }
+          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'm.c')
+            @'
+          #include <iostream>
+          int main() { std::cout << "cpp-ok\n"; }
+          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'm.cpp')
+            @'
+          public class Main { public static void main(String[] args) { System.out.println("java-ok"); } }
+          '@ | Set-Content -Encoding UTF8 (Join-Path $tmp 'Main.java')
+            $oldPath = $env:PATH
+            $env:PATH = ''
+            $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $tmp 'zig-global'
+            $env:ZIG_LOCAL_CACHE_DIR = Join-Path $tmp 'zig-local'
+            try {
+              $pyOut = (& (Join-Path $rt 'python\python.exe') -I (Join-Path $tmp 'main.py') | Out-String).Trim()
+              if ($pyOut -ne 'py-ok') { throw "Python mismatch: $pyOut" }
+              & (Join-Path $rt 'zig\zig.exe') cc -std=c11 -O2 -o (Join-Path $tmp 'c_bin.exe') (Join-Path $tmp 'm.c')
+              if ($LASTEXITCODE -ne 0) { throw "C compile failed" }
+              $cOut = (& (Join-Path $tmp 'c_bin.exe') | Out-String).Trim()
+              if ($cOut -ne 'c-ok') { throw "C mismatch: $cOut" }
+              & (Join-Path $rt 'zig\zig.exe') c++ -std=c++17 -O2 -o (Join-Path $tmp 'cpp_bin.exe') (Join-Path $tmp 'm.cpp')
+              if ($LASTEXITCODE -ne 0) { throw "C++ compile failed" }
+              $cppOut = (& (Join-Path $tmp 'cpp_bin.exe') | Out-String).Trim()
+              if ($cppOut -ne 'cpp-ok') { throw "C++ mismatch: $cppOut" }
+              & (Join-Path $rt 'java\bin\javac.exe') -d $tmp (Join-Path $tmp 'Main.java')
+              if ($LASTEXITCODE -ne 0) { throw "Java compile failed" }
+              $javaOut = (& (Join-Path $rt 'java\bin\java.exe') -cp $tmp Main | Out-String).Trim()
+              if ($javaOut -ne 'java-ok') { throw "Java mismatch: $javaOut" }
+            } finally {
+              $env:PATH = $oldPath
+              Remove-Item Env:ZIG_GLOBAL_CACHE_DIR, Env:ZIG_LOCAL_CACHE_DIR -ErrorAction SilentlyContinue
+            }
+            $env:PLATFORM_TEST_RUNTIMES_DIR = $rt
+            try {
+              cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
+              if ($LASTEXITCODE -ne 0) { throw "Sandboxed runner check on installed Windows runtimes failed" }
+            } finally {
+              Remove-Item Env:PLATFORM_TEST_RUNTIMES_DIR -ErrorAction SilentlyContinue
+            }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+      - name: Verify mounted macOS DMG runtimes
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(find apps/student-desktop/target/release/bundle/dmg -name '*.dmg' -print -quit)"
+          test -n "$DMG"
+          MOUNT_DIR="$(mktemp -d)"
+          TMP="$(mktemp -d)"
+          cleanup() {
+            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+            rm -rf "$MOUNT_DIR" "$TMP"
+          }
+          trap cleanup EXIT
+          hdiutil attach "$DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readonly
+          APP_BUNDLE="$(find "$MOUNT_DIR" -maxdepth 2 -name '*.app' -print -quit)"
+          test -n "$APP_BUNDLE"
+          RT="$APP_BUNDLE/Contents/Resources/runtimes"
+          test -f "$RT/manifest.json"
+          test -x "$RT/python/bin/python3"
+          test -x "$RT/java/bin/java"
+          test -x "$RT/java/bin/javac"
+          test -x "$RT/zig/zig"
+          mkdir -p "$TMP/home"
+          cat > "$TMP/main.py" <<'PY'
+          print("py-ok")
+          PY
+          cat > "$TMP/m.c" <<'C'
+          #include <stdio.h>
+          int main(void) { puts("c-ok"); return 0; }
+          C
+          cat > "$TMP/m.cpp" <<'CPP'
+          #include <iostream>
+          int main() { std::cout << "cpp-ok\n"; }
+          CPP
+          cat > "$TMP/Main.java" <<'JAVA'
+          public class Main { public static void main(String[] args) { System.out.println("java-ok"); } }
+          JAVA
+          test "$(env -i HOME="$TMP/home" PATH="" "$RT/python/bin/python3" -I "$TMP/main.py")" = "py-ok"
+          env -i HOME="$TMP/home" PATH="" "$RT/zig/zig" cc -std=c11 -O2 -o "$TMP/c_bin" "$TMP/m.c"
+          test "$(env -i HOME="$TMP/home" PATH="" "$TMP/c_bin")" = "c-ok"
+          env -i HOME="$TMP/home" PATH="" "$RT/zig/zig" c++ -std=c++17 -O2 -o "$TMP/cpp_bin" "$TMP/m.cpp"
+          test "$(env -i HOME="$TMP/home" PATH="" "$TMP/cpp_bin")" = "cpp-ok"
+          env -i HOME="$TMP/home" PATH="" "$RT/java/bin/javac" -d "$TMP" "$TMP/Main.java"
+          test "$(env -i HOME="$TMP/home" PATH="" "$RT/java/bin/java" -cp "$TMP" Main)" = "java-ok"
+          PLATFORM_TEST_RUNTIMES_DIR="$RT" cargo test --manifest-path apps/student-desktop/Cargo.toml bundled_toolchains -- --ignored
       - name: Collect installers
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist-installers
           find apps/student-desktop/target/release/bundle -maxdepth 2 -type f \
             \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
             -exec cp {} dist-installers/ \;
+          (cd dist-installers && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           ls -la dist-installers
           test -n "$(ls dist-installers)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -146,7 +146,9 @@ mod tests {
     #[ignore = "needs runtimes fetched by scripts/fetch-runtimes.mjs"]
     fn bundled_toolchains_compile_and_run() {
         use crate::runner::{Limits, Mode, RunSpec, TestCase, run_tests};
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtimes");
+        let root = std::env::var_os("PLATFORM_TEST_RUNTIMES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("runtimes"));
         assert!(
             root.join("manifest.json").is_file(),
             "run fetch-runtimes first"
