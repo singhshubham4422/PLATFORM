@@ -215,7 +215,9 @@ export function Playground() {
             ? `Stopped: used more than ${PLAYGROUND_LIMITS.memoryLimitMb} MB`
             : result.verdict === 'OUTPUT_LIMIT_EXCEEDED'
               ? 'Stopped: printed too much output'
-              : 'Runtime error';
+              : result.verdict === 'RUNNER_ERROR'
+                ? 'Runner error — please try again'
+                : 'Runtime error';
 
   return (
     <section className="playground" aria-label="Code playground">

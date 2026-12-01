@@ -58,7 +58,7 @@ type Phase = 'idle' | 'QUEUED' | 'COMPILING' | 'RUNNING' | 'done';
 
 function VerdictPill({ verdict }: { verdict: string | null | undefined }) {
   const ok = verdict === 'ACCEPTED';
-  const neutral = !verdict || verdict === 'JUDGE_UNAVAILABLE' || verdict === 'SUBMISSION_FAILED';
+  const neutral = !verdict || verdict === 'JUDGE_UNAVAILABLE' || verdict === 'SUBMISSION_FAILED' || verdict === 'RUNNER_ERROR';
   return <span className={`ws-pill ${ok ? 'ws-pill-ok' : neutral ? 'ws-pill-neutral' : 'ws-pill-bad'}`}>{verdictLabel(verdict)}</span>;
 }
 

@@ -440,3 +440,140 @@ mod probe {
         );
     }
 }
+
+// ---- D3/D4: partial output and compile-error classification (cross-platform, no compilers). ----
+use crate::runtimes::ResolvedRuntime;
+use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
+
+fn sample_output() -> Output {
+    Output {
+        out: vec![],
+        err: vec![],
+        code: Some(0),
+        timed: false,
+        cancelled: false,
+        overflow: false,
+        partial: false,
+        elapsed: 1,
+        peak_kb: 0,
+        memory_limit_hit: false,
+        cpu_limit_hit: false,
+    }
+}
+
+struct OneThenBlock {
+    sent: bool,
+}
+impl std::io::Read for OneThenBlock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.sent {
+            self.sent = true;
+            let msg = b"hello world\n";
+            buf[..msg.len()].copy_from_slice(msg);
+            Ok(msg.len())
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            Ok(0)
+        }
+    }
+}
+
+#[test]
+fn reader_that_outlives_the_deadline_keeps_partial_output() {
+    let overflow = Arc::new(AtomicBool::new(false));
+    let (handle, buf) = spawn_capped(OneThenBlock { sent: false }, 1024, overflow);
+    let complete = join_bounded(handle, std::time::Duration::from_millis(200)).is_some();
+    assert!(!complete, "reader should outlive the deadline");
+    assert_eq!(String::from_utf8_lossy(&snapshot(&buf)), "hello world\n");
+}
+
+#[test]
+fn incomplete_reader_makes_a_clean_run_a_runner_error_not_wrong_answer() {
+    let mut o = sample_output();
+    o.partial = true;
+    // Output equals the expected answer, but a partial read must not be trusted.
+    assert_eq!(
+        run_case_verdict(&o, "PYTHON", "", "answer", Some("answer")),
+        "RUNNER_ERROR"
+    );
+}
+
+#[test]
+fn real_limits_still_win_over_a_partial_read() {
+    let mut timed = sample_output();
+    timed.partial = true;
+    timed.timed = true;
+    assert_eq!(
+        run_case_verdict(&timed, "PYTHON", "", "", Some("x")),
+        "TIME_LIMIT_EXCEEDED"
+    );
+    let mut flood = sample_output();
+    flood.partial = true;
+    flood.overflow = true;
+    assert_eq!(
+        run_case_verdict(&flood, "PYTHON", "", "", Some("x")),
+        "OUTPUT_LIMIT_EXCEEDED"
+    );
+}
+
+#[test]
+fn complete_clean_run_still_matches_expected() {
+    let o = sample_output();
+    assert_eq!(
+        run_case_verdict(&o, "PYTHON", "", "answer\n", Some("answer")),
+        "ACCEPTED"
+    );
+    assert_eq!(
+        run_case_verdict(&o, "PYTHON", "", "nope\n", Some("answer")),
+        "WRONG_ANSWER"
+    );
+}
+
+#[test]
+fn compile_limit_is_a_runner_error_not_a_compile_error() {
+    let mut timed = sample_output();
+    timed.code = None;
+    timed.timed = true;
+    assert!(compile_hit_limit(&timed));
+    assert!(
+        limit_message(&timed)
+            .to_lowercase()
+            .contains("runner limit")
+    );
+    let ok = sample_output();
+    assert!(!compile_hit_limit(&ok));
+}
+
+#[test]
+fn first_compiler_error_keeps_only_the_first_block() {
+    let raw = "warning: unused variable\nnote: here\nsrc/main.c:3:9: error: expected ';'\n    3 | int x\n      |     ^\nsrc/main.c:9: error: too many errors\n";
+    let first = first_compiler_error(raw);
+    assert!(first.contains("expected ';'"), "{first}");
+    assert!(
+        !first.contains("too many errors"),
+        "later errors must be dropped: {first}"
+    );
+}
+
+#[test]
+fn clean_compile_hides_runtime_and_temp_paths() {
+    let rt = ResolvedRuntime {
+        language: "C".into(),
+        version: "1".into(),
+        path: r"C:\tools\runtime".into(),
+        source_file: "main.c".into(),
+        compile: None,
+        run: vec![],
+        env: vec![],
+    };
+    let temp = std::env::temp_dir().join("x");
+    let raw = format!(
+        r"error at C:\tools\runtime\bin\clang.exe and {}",
+        temp.to_string_lossy()
+    );
+    let cleaned = clean_compile(raw.as_bytes(), Path::new(r"C:\work"), &rt);
+    assert!(cleaned.contains("<runtime>"), "{cleaned}");
+    assert!(cleaned.contains("<tmp>"), "{cleaned}");
+    assert!(!cleaned.contains("C:\\tools\\runtime"), "{cleaned}");
+}

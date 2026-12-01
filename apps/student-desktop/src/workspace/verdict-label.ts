@@ -8,6 +8,7 @@ const VERDICT_LABEL: Record<string, string> = {
   OUTPUT_LIMIT_EXCEEDED: 'Output Limit Exceeded',
   JUDGE_UNAVAILABLE: 'Judge Unavailable',
   SUBMISSION_FAILED: 'Submission Failed',
+  RUNNER_ERROR: 'Runner Error',
 };
 
 export function verdictLabel(verdict: string | null | undefined): string {

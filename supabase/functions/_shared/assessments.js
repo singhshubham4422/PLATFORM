@@ -5,7 +5,7 @@ import { createOci } from './oci.js';
 const nowIso = () => new Date().toISOString();
 const failDb = (e) => { if (e) throw new Error('DATABASE_OPERATION_FAILED'); };
 const LANGUAGES = new Set(['PYTHON', 'C', 'CPP', 'JAVA']);
-const VERDICTS = new Set(['ACCEPTED','WRONG_ANSWER','COMPILE_ERROR','RUNTIME_ERROR','TIME_LIMIT_EXCEEDED','MEMORY_LIMIT_EXCEEDED','OUTPUT_LIMIT_EXCEEDED','JUDGE_UNAVAILABLE','SUBMISSION_FAILED']);
+const VERDICTS = new Set(['ACCEPTED','WRONG_ANSWER','COMPILE_ERROR','RUNTIME_ERROR','TIME_LIMIT_EXCEEDED','MEMORY_LIMIT_EXCEEDED','OUTPUT_LIMIT_EXCEEDED','JUDGE_UNAVAILABLE','SUBMISSION_FAILED','RUNNER_ERROR']);
 const isB64Key = (v) => { if (typeof v !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(v)) return false; try { return atob(v).length === 32; } catch { return false; } };
 
 async function activeProfile(userClient, userId, roles) {

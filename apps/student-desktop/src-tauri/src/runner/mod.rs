@@ -346,6 +346,9 @@ struct Output {
     timed: bool,
     cancelled: bool,
     overflow: bool,
+    /// A pipe reader did not finish before its deadline (e.g. a surviving child still holds
+    /// the handle), so `out`/`err` may be truncated even though the program exited cleanly.
+    partial: bool,
     elapsed: u64,
     peak_kb: u64,
     memory_limit_hit: bool,
@@ -450,11 +453,9 @@ fn execute(
         .stderr
         .take()
         .ok_or_else(|| "IO: stderr unavailable".to_string())?;
-    let o = overflow.clone();
     let out_limit = out_limit.max(1);
-    let out_thread = thread::spawn(move || read_capped(out, out_limit, o));
-    let err_thread =
-        thread::spawn(move || read_capped(err, 16 * 1024, Arc::new(AtomicBool::new(false))));
+    let (out_thread, out_buf) = spawn_capped(out, out_limit, overflow.clone());
+    let (err_thread, err_buf) = spawn_capped(err, 16 * 1024, Arc::new(AtomicBool::new(false)));
     let mut timed = false;
     let mut cancelled = false;
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -511,8 +512,13 @@ fn execute(
         (0u64, false, false)
     };
     let _ = join_bounded(writer, Duration::from_millis(500));
-    let out = join_bounded(out_thread, Duration::from_millis(500)).unwrap_or_default();
-    let err = join_bounded(err_thread, Duration::from_millis(500)).unwrap_or_default();
+    // Keep partial output even if a reader outlives the deadline: a surviving child may still
+    // hold the pipe, and discarding what was already read would misreport a correct program.
+    let out_complete = join_bounded(out_thread, Duration::from_millis(500)).is_some();
+    let err_complete = join_bounded(err_thread, Duration::from_millis(500)).is_some();
+    let out = snapshot(&out_buf);
+    let err = snapshot(&err_buf);
+    let partial = !(out_complete && err_complete);
     #[cfg(windows)]
     drop(job);
     #[cfg(windows)]
@@ -533,6 +539,7 @@ fn execute(
         timed,
         cancelled,
         overflow: overflow.load(Ordering::Relaxed),
+        partial,
         elapsed,
         peak_kb,
         memory_limit_hit,
@@ -550,29 +557,134 @@ fn kill_tree(child: &mut std::process::Child) {
 fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
-fn read_capped<R: std::io::Read>(mut r: R, cap: usize, overflow: Arc<AtomicBool>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = cap.saturating_sub(out.len());
-                out.extend_from_slice(&buf[..n.min(room)]);
-                if n > room {
-                    overflow.store(true, Ordering::Relaxed);
+/// Drains a pipe on a worker thread into a shared buffer so the caller can keep whatever was
+/// read even when the reader outlives its join deadline (a surviving child holding the pipe).
+fn spawn_capped<R: std::io::Read + Send + 'static>(
+    mut r: R,
+    cap: usize,
+    overflow: Arc<AtomicBool>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
+    let sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let writer = sink.clone();
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = match writer.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let room = cap.saturating_sub(out.len());
+                    out.extend_from_slice(&buf[..n.min(room)]);
+                    if n > room {
+                        overflow.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
+    });
+    (handle, sink)
+}
+
+fn snapshot(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    match buf.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
     }
-    out
 }
 fn clean(text: &[u8], work: &Path) -> String {
-    let w = work.to_string_lossy();
-    let s = String::from_utf8_lossy(text).replace(w.as_ref(), "<work>");
+    replace_path(String::from_utf8_lossy(text).into_owned(), work, "<work>")
+}
+/// Scrubs diagnostics for the compile phase: the work folder, the installed runtime path and the
+/// OS temp directory must never appear in a message shown to the student.
+fn clean_compile(text: &[u8], root: &Path, rt: &ResolvedRuntime) -> String {
+    let s = replace_path(String::from_utf8_lossy(text).into_owned(), root, "<work>");
+    let s = replace_path(s, Path::new(&rt.path), "<runtime>");
+    replace_path(s, &std::env::temp_dir(), "<tmp>")
+}
+fn replace_path(mut s: String, path: &Path, tag: &str) -> String {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return s;
+    }
+    s = s.replace(raw.as_ref(), tag);
     #[cfg(windows)]
-    let s = s.replace(&w.replace('\\', "/"), "<work>");
+    {
+        s = s.replace(&raw.replace('\\', "/"), tag);
+    }
     s
+}
+
+/// A compile that tripped a runner resource limit (wall clock, CPU, memory, output flood) is a
+/// runner problem, not a student mistake, so it must not be reported as a compile error.
+fn compile_hit_limit(o: &Output) -> bool {
+    o.timed || o.cpu_limit_hit || o.memory_limit_hit || o.overflow
+}
+fn limit_message(o: &Output) -> String {
+    if o.overflow {
+        "The compiler produced too much output. This is a runner limit, not an error in your code; try again.".to_string()
+    } else if o.memory_limit_hit {
+        "The compiler ran out of memory. This is a runner limit, not an error in your code; try simplifying very large files.".to_string()
+    } else {
+        "The compiler could not finish within the runner's time limit. This is a runner limit, not an error in your code; try again.".to_string()
+    }
+}
+/// Keeps only the first compiler diagnostic block (with its caret/source context) so students see
+/// the real first error instead of a wall of cascading notes.
+fn first_compiler_error(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error") || low.contains("undefined reference")
+    });
+    let Some(start) = start else {
+        return text.trim().chars().take(4000).collect();
+    };
+    let mut block: Vec<&str> = vec![lines[start]];
+    for line in &lines[start + 1..] {
+        let low = line.to_ascii_lowercase();
+        if line.trim().is_empty()
+            || block.len() >= 8
+            || low.contains("error")
+            || low.contains("undefined reference")
+        {
+            break;
+        }
+        block.push(line);
+    }
+    block.join("\n").trim().chars().take(4000).collect()
+}
+/// Maps one finished run to a verdict. Output that a reader could not fully drain (`partial`)
+/// becomes RUNNER_ERROR instead of WRONG_ANSWER, so a correct program is never failed on
+/// truncated output; genuine limits/timeouts still win over `partial`.
+fn run_case_verdict(
+    o: &Output,
+    language: &str,
+    err: &str,
+    out: &str,
+    expected: Option<&str>,
+) -> &'static str {
+    if o.cancelled {
+        "CANCELLED"
+    } else if o.overflow {
+        "OUTPUT_LIMIT_EXCEEDED"
+    } else if o.memory_limit_hit && (o.code != Some(0) || o.timed) {
+        "MEMORY_LIMIT_EXCEEDED"
+    } else if o.timed || o.cpu_limit_hit {
+        "TIME_LIMIT_EXCEEDED"
+    } else if o.code != Some(0) && language == "JAVA" && err.contains("OutOfMemoryError") {
+        "MEMORY_LIMIT_EXCEEDED"
+    } else if o.code != Some(0) {
+        "RUNTIME_ERROR"
+    } else if o.partial {
+        "RUNNER_ERROR"
+    } else if expected.is_none_or(|e| compare::outputs_match(out, e)) {
+        "ACCEPTED"
+    } else {
+        "WRONG_ANSWER"
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -668,8 +780,24 @@ fn run_tests_inner(
                 );
             }
             Ok(o) if o.code == Some(0) && !o.timed => {}
+            Ok(o) if compile_hit_limit(&o) => {
+                // A runner resource limit is not a student compile error.
+                compile_output = Some(limit_message(&o));
+                return result(
+                    spec,
+                    attempt,
+                    started,
+                    compile_output,
+                    vec![],
+                    "RUNNER_ERROR",
+                    0,
+                    total,
+                    0,
+                );
+            }
             Ok(o) => {
-                compile_output = Some(clean(&[o.err, o.out].concat(), &root));
+                let full = clean_compile(&[o.err, o.out].concat(), &root, rt);
+                compile_output = Some(first_compiler_error(&full));
                 return result(
                     spec,
                     attempt,
@@ -683,7 +811,7 @@ fn run_tests_inner(
                 );
             }
             Err(e) => {
-                compile_output = Some(e);
+                compile_output = Some(clean_compile(e.as_bytes(), &root, rt));
                 return result(
                     spec,
                     attempt,
@@ -752,29 +880,13 @@ fn run_tests_inner(
             Ok(o) => {
                 let out = clean(&o.out, &root);
                 let err = clean(&o.err, &root);
-                let v = if o.cancelled {
-                    "CANCELLED"
-                } else if o.overflow {
-                    "OUTPUT_LIMIT_EXCEEDED"
-                } else if o.memory_limit_hit && (o.code != Some(0) || o.timed) {
-                    "MEMORY_LIMIT_EXCEEDED"
-                } else if o.timed || o.cpu_limit_hit {
-                    "TIME_LIMIT_EXCEEDED"
-                } else if o.code != Some(0)
-                    && (spec.language == "JAVA" && err.contains("OutOfMemoryError"))
-                {
-                    "MEMORY_LIMIT_EXCEEDED"
-                } else if o.code != Some(0) {
-                    "RUNTIME_ERROR"
-                } else if case
-                    .expected_output
-                    .as_ref()
-                    .is_none_or(|e| compare::outputs_match(&out, e))
-                {
-                    "ACCEPTED"
-                } else {
-                    "WRONG_ANSWER"
-                };
+                let v = run_case_verdict(
+                    &o,
+                    &spec.language,
+                    &err,
+                    &out,
+                    case.expected_output.as_deref(),
+                );
                 (v, out, err, o.elapsed, o.peak_kb)
             }
             Err(e) => ("RUNTIME_ERROR", String::new(), e, 0, 0),
