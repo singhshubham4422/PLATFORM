@@ -5,7 +5,7 @@ export interface AuthService {
   verifyOtp(email: string, token: string): Promise<void>;
   loadProfile(): Promise<Profile | null>;
   signOut(): Promise<void>;
-  hasSession(): Promise<boolean>;
+  hasSession(timeoutMs?: number): Promise<boolean>;
   onAuthStateChange?(callback: (event: string) => void): () => void;
 }
 
