@@ -95,6 +95,27 @@ describe('keychain session storage', () => {
     // A failed reload must not corrupt the cached copy.
     // (cache is only replaced on a successful reload)
   });
+
+  it('keeps the session in memory and reports clearly when the OS keychain is unavailable', async () => {
+    const { createKeychainStorage } = await import('./supabase-client');
+    const onError = vi.fn();
+    const unavailable = () => {
+      throw new Error('Secure credential storage unavailable: no Secret Service');
+    };
+    const s = createKeychainStorage({
+      load: async () => unavailable(),
+      save: async () => unavailable(),
+      clear: async () => unavailable(),
+      onError,
+    });
+    // A missing keychain must not sign the student out — reads fall back to empty memory.
+    expect(await s.getItem('k')).toBeNull();
+    // Writes stay in memory for this run, never persisted in plaintext.
+    await s.setItem('k', 'v');
+    expect(await s.getItem('k')).toBe('v');
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect((onError.mock.calls[0]![0] as Error).message).toMatch(/in memory/i);
+  });
 });
 
 describe('activity queue', () => {

@@ -782,70 +782,71 @@ fn assessment_status(
     assessment::status(&c, secrets.0.as_ref(), &uid, &aid, &info)
 }
 
-#[cfg(target_os = "windows")]
 const CREDENTIAL_SERVICE: &str = "com.platform.student";
-#[cfg(target_os = "windows")]
 const CREDENTIAL_USER: &str = "auth-session";
 
-#[cfg(any(target_os = "windows", test))]
 const CREDENTIAL_CHUNK_CHARS: usize = 900;
 
-#[cfg(target_os = "windows")]
 static KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KvError {
     NoEntry,
     Other(String),
 }
 
-#[cfg(any(target_os = "windows", test))]
 trait KvBackend {
     fn get(&self, key: &str) -> Result<String, KvError>;
     fn set(&self, key: &str, val: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), KvError>;
 }
 
-#[cfg(target_os = "windows")]
-struct WindowsKeyringBackend<'a> {
+/// Platform-native keychain backend: Windows Credential Manager, macOS Keychain, or the
+/// freedesktop Secret Service on Linux. The `keyring` crate selects the store per target.
+struct KeyringKvBackend<'a> {
     service: &'a str,
 }
 
-#[cfg(target_os = "windows")]
-impl KvBackend for WindowsKeyringBackend<'_> {
+/// Maps a keyring error to a stable message. Availability faults (no unlocked Secret
+/// Service, locked/locked-down store) include "unavailable" so the JS session adapter can
+/// fall back to an in-memory session with a clear message instead of failing sign-in.
+fn keyring_kv_message(context: &str, e: keyring::Error) -> String {
+    match e {
+        keyring::Error::NoStorageAccess(_)
+        | keyring::Error::PlatformFailure(_)
+        | keyring::Error::Invalid(..) => format!("Secure credential storage unavailable: {e}"),
+        _ => format!("Could not {context} secure credentials: {e}"),
+    }
+}
+
+impl KvBackend for KeyringKvBackend<'_> {
     fn get(&self, key: &str) -> Result<String, KvError> {
         let entry = keyring::Entry::new(self.service, key)
-            .map_err(|e| KvError::Other(format!("Windows Credential Manager unavailable: {e}")))?;
+            .map_err(|e| KvError::Other(keyring_kv_message("read", e)))?;
         match entry.get_password() {
             Ok(v) => Ok(v),
             Err(keyring::Error::NoEntry) => Err(KvError::NoEntry),
-            Err(e) => Err(KvError::Other(format!(
-                "Could not read secure credentials: {e}"
-            ))),
+            Err(e) => Err(KvError::Other(keyring_kv_message("read", e))),
         }
     }
     fn set(&self, key: &str, val: &str) -> Result<(), String> {
         let entry = keyring::Entry::new(self.service, key)
-            .map_err(|e| format!("Windows Credential Manager unavailable: {e}"))?;
+            .map_err(|e| keyring_kv_message("store", e))?;
         entry
             .set_password(val)
-            .map_err(|e| format!("Could not store credentials securely: {e}"))
+            .map_err(|e| keyring_kv_message("store", e))
     }
     fn delete(&self, key: &str) -> Result<(), KvError> {
         let entry = keyring::Entry::new(self.service, key)
-            .map_err(|e| KvError::Other(format!("Windows Credential Manager unavailable: {e}")))?;
+            .map_err(|e| KvError::Other(keyring_kv_message("remove", e)))?;
         match entry.delete_credential() {
             Ok(()) => Ok(()),
             Err(keyring::Error::NoEntry) => Err(KvError::NoEntry),
-            Err(e) => Err(KvError::Other(format!(
-                "Could not remove secure credentials: {e}"
-            ))),
+            Err(e) => Err(KvError::Other(keyring_kv_message("remove", e))),
         }
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     let rest = val.strip_prefix("v2:")?;
     let (gen_str, count_str) = rest.split_once(':')?;
@@ -854,7 +855,6 @@ fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
     Some((generation, count))
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn parse_v3_header(val: &str) -> Option<(u64, usize, usize, &str)> {
     let rest = val.strip_prefix("v3:")?;
     let mut parts = rest.splitn(4, ':');
@@ -868,7 +868,6 @@ fn parse_v3_header(val: &str) -> Option<(u64, usize, usize, &str)> {
     Some((generation, count, byte_len, checksum))
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn cleanup_old_chunks_with(backend: &dyn KvBackend, user: &str, old_header: Option<&str>) {
     let Some(header) = old_header else {
         return;
@@ -891,7 +890,6 @@ fn cleanup_old_chunks_with(backend: &dyn KvBackend, user: &str, old_header: Opti
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn store_session_with(backend: &dyn KvBackend, user: &str, session: &str) -> Result<(), String> {
     // Windows Credential Manager caps CredentialBlobSize at 2560 bytes (1280 UTF-16 chars).
     // Only NoEntry may mean "no prior header"; any other read error aborts so we never overwrite live chunks.
@@ -962,7 +960,6 @@ fn store_session_with(backend: &dyn KvBackend, user: &str, session: &str) -> Res
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn load_session_with(backend: &dyn KvBackend, user: &str) -> Result<Option<String>, String> {
     let val = match backend.get(user) {
         Ok(session) => session,
@@ -1023,7 +1020,6 @@ fn load_session_with(backend: &dyn KvBackend, user: &str) -> Result<Option<Strin
     Ok(Some(out))
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn delete_session_with(backend: &dyn KvBackend, user: &str) -> Result<(), String> {
     let existing = match backend.get(user) {
         Ok(h) => Some(h),
@@ -1038,65 +1034,40 @@ fn delete_session_with(backend: &dyn KvBackend, user: &str) -> Result<(), String
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
 fn store_session_in_keyring(service: &str, user: &str, session: &str) -> Result<(), String> {
     let _guard = KEYRING_MUTEX
         .lock()
         .map_err(|_| "Credential store lock poisoned".to_string())?;
-    store_session_with(&WindowsKeyringBackend { service }, user, session)
+    store_session_with(&KeyringKvBackend { service }, user, session)
 }
 
-#[cfg(target_os = "windows")]
 fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>, String> {
     let _guard = KEYRING_MUTEX
         .lock()
         .map_err(|_| "Credential store lock poisoned".to_string())?;
-    load_session_with(&WindowsKeyringBackend { service }, user)
+    load_session_with(&KeyringKvBackend { service }, user)
 }
 
-#[cfg(target_os = "windows")]
 fn delete_session_from_keyring(service: &str, user: &str) -> Result<(), String> {
     let _guard = KEYRING_MUTEX
         .lock()
         .map_err(|_| "Credential store lock poisoned".to_string())?;
-    delete_session_with(&WindowsKeyringBackend { service }, user)
+    delete_session_with(&KeyringKvBackend { service }, user)
 }
 
 #[tauri::command]
 fn store_auth_session(session: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        store_session_in_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER, &session)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = session;
-        Err("Secure credential storage is not configured for this platform".to_string())
-    }
+    store_session_in_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER, &session)
 }
 
 #[tauri::command]
 fn load_auth_session() -> Result<Option<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        load_session_from_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
+    load_session_from_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER)
 }
 
 #[tauri::command]
 fn delete_auth_session() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        delete_session_from_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(())
-    }
+    delete_session_from_keyring(CREDENTIAL_SERVICE, CREDENTIAL_USER)
 }
 
 #[cfg(test)]
@@ -1244,35 +1215,30 @@ mod tests {
     }
 
     #[test]
-    fn non_windows_store_returns_explicit_error_and_windows_roundtrips_isolated_key() {
-        #[cfg(target_os = "windows")]
-        {
-            assert_eq!(CREDENTIAL_SERVICE, "com.platform.student");
-            assert_eq!(CREDENTIAL_USER, "auth-session");
-            let test_service = "com.platform.student.unit-test";
-            let test_user = "test-session-entry";
-            let _ = delete_session_from_keyring(test_service, test_user);
-            assert_eq!(
-                load_session_from_keyring(test_service, test_user).unwrap(),
-                None
-            );
-            store_session_in_keyring(test_service, test_user, "{\"ok\":true}").unwrap();
-            assert_eq!(
-                load_session_from_keyring(test_service, test_user).unwrap(),
-                Some("{\"ok\":true}".to_string())
-            );
-            delete_session_from_keyring(test_service, test_user).unwrap();
-            assert_eq!(
-                load_session_from_keyring(test_service, test_user).unwrap(),
-                None
-            );
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            assert!(store_auth_session("{}".to_string()).is_err());
-            assert_eq!(load_auth_session().unwrap(), None);
-            assert!(delete_auth_session().is_ok());
+    fn keyring_roundtrips_isolated_key_or_reports_unavailable() {
+        assert_eq!(CREDENTIAL_SERVICE, "com.platform.student");
+        assert_eq!(CREDENTIAL_USER, "auth-session");
+        let test_service = "com.platform.student.unit-test";
+        let test_user = "test-session-entry";
+        let _ = delete_session_from_keyring(test_service, test_user);
+        match store_session_in_keyring(test_service, test_user, "{\"ok\":true}") {
+            Ok(()) => {
+                assert_eq!(
+                    load_session_from_keyring(test_service, test_user).unwrap(),
+                    Some("{\"ok\":true}".to_string())
+                );
+                delete_session_from_keyring(test_service, test_user).unwrap();
+                assert_eq!(
+                    load_session_from_keyring(test_service, test_user).unwrap(),
+                    None
+                );
+            }
+            // Headless Linux (no unlocked Secret Service) must fail with a clear, actionable
+            // message rather than silently persisting tokens in plaintext.
+            Err(e) => assert!(
+                e.to_lowercase().contains("unavailable"),
+                "unexpected keychain error: {e}"
+            ),
         }
     }
 }

@@ -75,6 +75,68 @@ export function createKeychainStorage(backend?: {
         })());
   let cache: Bag | null = null;
   let ioQueue: Promise<unknown> = Promise.resolve();
+  // When the OS keychain is unavailable (e.g. a Linux desktop with no unlocked Secret
+  // Service), keep the session in memory for this run instead of failing sign-in, and
+  // never fall back to writing tokens in plaintext.
+  let memOnly = false;
+  let memValue: string | null = null;
+  let notifiedUnavailable = false;
+  const isUnavailable = (e: unknown) => /unavailable|not configured/i.test(e instanceof Error ? e.message : String(e));
+  const noteUnavailable = () => {
+    if (notifiedUnavailable) return;
+    notifiedUnavailable = true;
+    backend?.onError?.(
+      new KeychainStorageError('Secure credential storage is unavailable; your session is kept in memory for this session only.'),
+    );
+  };
+  const loadString = async (): Promise<string | null> => {
+    if (memOnly) return memValue;
+    try {
+      return await withRetries(() => io.load());
+    } catch (e) {
+      if (isUnavailable(e)) {
+        memOnly = true;
+        memValue = null;
+        noteUnavailable();
+        return memValue;
+      }
+      throw e;
+    }
+  };
+  const saveString = async (v: string): Promise<void> => {
+    if (memOnly) {
+      memValue = v;
+      return;
+    }
+    try {
+      await withRetries(() => io.save(v));
+    } catch (e) {
+      if (isUnavailable(e)) {
+        memOnly = true;
+        memValue = v;
+        noteUnavailable();
+        return;
+      }
+      throw e;
+    }
+  };
+  const clearString = async (): Promise<void> => {
+    if (memOnly) {
+      memValue = null;
+      return;
+    }
+    try {
+      await withRetries(() => io.clear());
+    } catch (e) {
+      if (isUnavailable(e)) {
+        memOnly = true;
+        memValue = null;
+        noteUnavailable();
+        return;
+      }
+      throw e;
+    }
+  };
   const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = ioQueue.then(fn, fn);
     ioQueue = next.catch(() => undefined);
@@ -84,7 +146,7 @@ export function createKeychainStorage(backend?: {
     if (cache) return cache;
     let raw: string | null;
     try {
-      raw = await withRetries(() => io.load());
+      raw = await loadString();
     } catch (e) {
       const err = new KeychainStorageError('Could not read secure credential storage.', e);
       backend?.onError?.(err);
@@ -112,8 +174,8 @@ export function createKeychainStorage(backend?: {
   };
   const write = async (bag: Bag) => {
     try {
-      if (Object.keys(bag).length === 0) await withRetries(() => io.clear());
-      else await withRetries(() => io.save(JSON.stringify(bag)));
+      if (Object.keys(bag).length === 0) await clearString();
+      else await saveString(JSON.stringify(bag));
     } catch (e) {
       const err = new KeychainStorageError('Could not save session to secure credential storage.', e);
       backend?.onError?.(err);

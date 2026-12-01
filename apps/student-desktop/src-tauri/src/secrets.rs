@@ -25,59 +25,49 @@ pub trait SecretStore: Send + Sync {
 /// Tauri-managed wrapper so commands can take `State<Secrets>`.
 pub struct Secrets(pub Box<dyn SecretStore>);
 
-#[cfg(target_os = "windows")]
 const SERVICE: &str = "com.platform.student";
 
+/// Normalizes a keychain error into a stable, user-facing string. Availability problems
+/// (no unlocked Secret Service on Linux, locked/locked-down store) are reported as
+/// "secure storage unavailable" so the app can fall back to an in-memory session and show
+/// a clear message, while genuine read/write faults are reported as failures.
+fn keychain_error(context: &str, e: keyring::Error) -> String {
+    match e {
+        keyring::Error::NoStorageAccess(_)
+        | keyring::Error::PlatformFailure(_)
+        | keyring::Error::Invalid(..) => {
+            format!("IO: secure storage unavailable: {e}")
+        }
+        _ => format!("IO: secure storage {context} failed: {e}"),
+    }
+}
+
 /// OS keychain store. Each secret is one credential entry under the app's service name.
+/// Uses the platform-native store: Windows Credential Manager, macOS Keychain, or the
+/// freedesktop Secret Service on Linux.
 pub struct KeyringSecrets;
 
 impl SecretStore for KeyringSecrets {
     fn get(&self, name: &str) -> Result<Option<String>, String> {
-        #[cfg(target_os = "windows")]
-        {
-            let entry = keyring::Entry::new(SERVICE, name)
-                .map_err(|e| format!("IO: secure storage unavailable: {e}"))?;
-            match entry.get_password() {
-                Ok(v) => Ok(Some(v)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(format!("IO: secure storage read failed: {e}")),
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Err("IO: secure storage unavailable".into())
+        let entry = keyring::Entry::new(SERVICE, name).map_err(|e| keychain_error("access", e))?;
+        match entry.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keychain_error("read", e)),
         }
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            keyring::Entry::new(SERVICE, name)
-                .and_then(|e| e.set_password(value))
-                .map_err(|e| format!("IO: secure storage write failed: {e}"))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (name, value);
-            Err("IO: secure storage unavailable".into())
-        }
+        keyring::Entry::new(SERVICE, name)
+            .and_then(|e| e.set_password(value))
+            .map_err(|e| keychain_error("write", e))
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            let entry = keyring::Entry::new(SERVICE, name)
-                .map_err(|e| format!("IO: secure storage unavailable: {e}"))?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(format!("IO: secure storage delete failed: {e}")),
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = name;
-            Ok(())
+        let entry = keyring::Entry::new(SERVICE, name).map_err(|e| keychain_error("access", e))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(keychain_error("delete", e)),
         }
     }
 }
