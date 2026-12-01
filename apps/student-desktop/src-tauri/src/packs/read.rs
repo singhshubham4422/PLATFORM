@@ -84,7 +84,10 @@ pub fn read_verified(
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|_| "UNSAFE_ARCHIVE".to_string())?;
-        let name = f.name().to_owned();
+        let name = f
+            .name()
+            .map_err(|_| "UNSAFE_ARCHIVE".to_string())?
+            .into_owned();
         if !safe_path(&name) || f.is_symlink() || f.size() > 50 * 1024 * 1024 {
             return Err("UNSAFE_ARCHIVE".into());
         }

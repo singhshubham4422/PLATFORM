@@ -269,7 +269,10 @@ pub fn extract_zip(archive_path: &Path, dest: &Path, archive_size: u64) -> Resul
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| "UNSAFE_ARCHIVE".to_string())?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|_| "UNSAFE_ARCHIVE".to_string())?
+            .replace('\\', "/");
         if !safe_archive_path(&name) || entry.size() > 1024 * 1024 * 1024 {
             return Err("UNSAFE_ARCHIVE".into());
         }
