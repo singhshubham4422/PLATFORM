@@ -148,8 +148,12 @@ export async function otpRoutes(app: FastifyInstance) {
     });
   });
 
-  // Development-only: read the latest message for an address from the dev outbox (used by E2E tests).
-  if (process.env.NODE_ENV !== 'production' && process.env.EMAIL_PROVIDER === 'dev-outbox') {
+  // Test-only: read the latest message for an address from the dev outbox (fails closed unless explicitly enabled).
+  if (
+    process.env.NODE_ENV === 'test' &&
+    process.env.ENABLE_DEV_OUTBOX === 'true' &&
+    process.env.EMAIL_PROVIDER === 'dev-outbox'
+  ) {
     app.get('/api/dev/outbox', async (request) => {
       const { to } = request.query as { to?: string };
       if (!to) throw Errors.badRequest('to is required');

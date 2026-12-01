@@ -267,18 +267,23 @@ pub fn extract_zip(archive_path: &Path, dest: &Path, archive_size: u64) -> Resul
     }
     let max_total = (archive_size.saturating_mul(4)).min(2 * 1024 * 1024 * 1024);
     let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| "UNSAFE_ARCHIVE".to_string())?;
         let name = entry
             .name()
             .map_err(|_| "UNSAFE_ARCHIVE".to_string())?
             .replace('\\', "/");
-        if !safe_archive_path(&name) || entry.size() > 1024 * 1024 * 1024 {
+        if !safe_archive_path(&name)
+            || entry.size() > 1024 * 1024 * 1024
+            || !seen.insert(name.clone())
+        {
             return Err("UNSAFE_ARCHIVE".into());
         }
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
             return Err("UNSAFE_ARCHIVE".into());
         }
@@ -295,7 +300,9 @@ pub fn extract_zip(archive_path: &Path, dest: &Path, archive_size: u64) -> Resul
             fs::create_dir_all(parent).map_err(|e| format!("IO: {e}"))?;
         }
         let mut target = File::create(&out).map_err(|e| format!("IO: {e}"))?;
-        let copied = std::io::copy(&mut entry, &mut target).map_err(|e| format!("IO: {e}"))?;
+        let limit = entry.size().saturating_add(1);
+        let copied = std::io::copy(&mut std::io::Read::take(&mut entry, limit), &mut target)
+            .map_err(|e| format!("IO: {e}"))?;
         if copied != entry.size() {
             return Err("UNSAFE_ARCHIVE".into());
         }
@@ -314,6 +321,7 @@ pub fn extract_zip(archive_path: &Path, dest: &Path, archive_size: u64) -> Resul
 fn safe_archive_path(name: &str) -> bool {
     if name.is_empty()
         || name.len() > 200
+        || name.contains('\0')
         || name.starts_with('/')
         || name.starts_with('\\')
         || name.contains('\\')

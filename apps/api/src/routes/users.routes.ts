@@ -302,16 +302,6 @@ export async function userRoutes(app: FastifyInstance) {
 
       await db.insert(users).values(newUser);
 
-      // Create credentials
-      const tempPassword = body.password || 'Welcome@123';
-      const passwordHash = await hashPassword(tempPassword);
-      await runWithRlsContext({ systemContext: 'AUTH' }, async () => {
-        await db.insert(credentials).values({
-          userId,
-          passwordHash,
-        });
-      });
-
       return reply.status(201).send({
         ...newUser,
         name: `${newUser.firstName} ${newUser.lastName}`,
@@ -509,8 +499,6 @@ export async function userRoutes(app: FastifyInstance) {
       const errors: Array<{ email?: string; reason: string }> = [];
       const created: Array<{ id: string; email: string; role: string }> = [];
 
-      const defaultPassHash = await hashPassword('Welcome@123');
-
       for (const row of rows) {
         if (!row.isValid || !row.email || !row.firstName || !row.lastName) {
           skipped++;
@@ -569,13 +557,6 @@ export async function userRoutes(app: FastifyInstance) {
           email: cleanEmail,
           role: targetRole,
           status: 'ACTIVE',
-        });
-
-        await runWithRlsContext({ systemContext: 'AUTH' }, async () => {
-          await db.insert(credentials).values({
-            userId,
-            passwordHash: defaultPassHash,
-          });
         });
 
         created.push({ id: userId, email: cleanEmail, role: targetRole });

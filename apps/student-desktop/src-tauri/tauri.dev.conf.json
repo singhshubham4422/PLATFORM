@@ -1,0 +1,7 @@
+{
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://localhost:3001 http://127.0.0.1:3001 https://wuvypzkbpqfvhusysnxq.supabase.co https://objectstorage.ap-hyderabad-1.oraclecloud.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+  }
+}

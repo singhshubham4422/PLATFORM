@@ -39,15 +39,17 @@ test('custom_access_token_hook allows OTP + refresh and rejects password/oauth/a
     const r3 = await client.query('SELECT public.custom_access_token_hook($1::jsonb) AS res', [JSON.stringify(pwEvent)]);
     assert.equal(r3.rows[0].res.error.http_code, 403);
 
-    // 4. Token refresh of a password session -> rejected 403
-    const refreshPwEvent = {
-      authentication_method: 'token_refresh',
-      claims: { sub: 'u1', amr: [{ method: 'password', timestamp: 1700000000 }] },
-    };
-    const r4 = await client.query('SELECT public.custom_access_token_hook($1::jsonb) AS res', [JSON.stringify(refreshPwEvent)]);
-    assert.equal(r4.rows[0].res.error.http_code, 403);
+    // 4. Token refresh of a pre-hook session (missing/non-otp amr) -> allowed so stay-signed-in isn't broken
+    for (const amr of [null, 'scalar', [], [{ method: 'password', timestamp: 1700000000 }]]) {
+      const refreshEv = {
+        authentication_method: 'token_refresh',
+        claims: { sub: 'u1', amr },
+      };
+      const r4 = await client.query('SELECT public.custom_access_token_hook($1::jsonb) AS res', [JSON.stringify(refreshEv)]);
+      assert.equal(r4.rows[0].res.error, undefined);
+    }
 
-    // 5. OAuth / anonymous / recovery -> rejected 403
+    // 5. OAuth / anonymous / recovery / null amr on otp -> rejected 403 without throwing
     for (const method of ['oauth', 'anonymous', 'recovery', 'sso']) {
       const ev = {
         authentication_method: method,
@@ -56,6 +58,9 @@ test('custom_access_token_hook allows OTP + refresh and rejects password/oauth/a
       const r = await client.query('SELECT public.custom_access_token_hook($1::jsonb) AS res', [JSON.stringify(ev)]);
       assert.equal(r.rows[0].res.error.http_code, 403, `${method} must be rejected`);
     }
+    const nullAmrOtp = { authentication_method: 'otp', claims: { sub: 'u1', amr: null } };
+    const rNull = await client.query('SELECT public.custom_access_token_hook($1::jsonb) AS res', [JSON.stringify(nullAmrOtp)]);
+    assert.equal(rNull.rows[0].res.error.http_code, 403);
   } finally {
     await client.end();
   }

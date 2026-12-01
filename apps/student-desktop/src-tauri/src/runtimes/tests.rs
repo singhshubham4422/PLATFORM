@@ -361,6 +361,61 @@ fn archive_rejects_parent_paths_and_extracts_only_inside_destination() {
 }
 
 #[test]
+fn archive_rejects_symlinks_duplicates_bombs_and_invalid_names() {
+    use std::io::Write;
+    let temp = tempdir().unwrap();
+    let target = temp.path().join("runtime");
+    fs::create_dir_all(&target).unwrap();
+
+    // 1. Symlink entry
+    let sym_zip = temp.path().join("sym.zip");
+    {
+        let mut w = zip::ZipWriter::new(fs::File::create(&sym_zip).unwrap());
+        w.add_symlink(
+            "bin/link",
+            "/etc/passwd",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert_eq!(
+        install::extract_zip(&sym_zip, &target, 1024).unwrap_err(),
+        "UNSAFE_ARCHIVE"
+    );
+
+    // 2. Duplicate entries (zip 9.9.0 rejects duplicates at write/read)
+    let dup_zip = temp.path().join("dup.zip");
+    {
+        let mut w = zip::ZipWriter::new(fs::File::create(&dup_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("bin/a", opts).unwrap();
+        w.write_all(b"1").unwrap();
+        assert!(w.start_file("bin/a", opts).is_err());
+        w.finish().unwrap();
+    }
+
+    // 3. Zip bomb (expanded > 4x archive_size)
+    let bomb_zip = temp.path().join("bomb.zip");
+    write_zip(&bomb_zip, "bin/big", &vec![b'A'; 4096]).unwrap();
+    assert_eq!(
+        install::extract_zip(&bomb_zip, &target, 100).unwrap_err(),
+        "UNSAFE_ARCHIVE"
+    );
+
+    // 4. Invalid / absolute / drive-letter names
+    for bad in ["/etc/passwd", "C:\\evil.exe", "", "bin/a\0b"] {
+        let bad_zip = temp.path().join("badname.zip");
+        write_zip(&bad_zip, bad, b"x").unwrap();
+        assert_eq!(
+            install::extract_zip(&bad_zip, &target, 1024).unwrap_err(),
+            "UNSAFE_ARCHIVE",
+            "expected rejection for {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn archive_verification_checks_hash_before_detached_signature() {
     let temp = tempdir().unwrap();
     let archive = temp.path().join("runtime.zip");

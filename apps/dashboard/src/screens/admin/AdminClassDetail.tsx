@@ -85,7 +85,9 @@ export function AdminClassDetail() {
         organizationId: profile.organization_id,
         classIds: [classId],
       });
-      setNotice('Invitation created. The user signs in with an email one-time code.');
+      setNotice(
+        `Account created for ${inviteEmail.trim()}. No invite email was sent — tell them to open the Dashboard or Desktop app and sign in with this email using a one-time code.`,
+      );
       setInviteEmail('');
       setInviteName('');
       members.reload();
@@ -185,7 +187,7 @@ export function AdminClassDetail() {
             </button>
           </form>
         </Card>
-        <Card title="Invite a user" description="Calls invite-user through the broker. No password is created.">
+        <Card title="Invite a user" description="Creates the account for OTP sign-in. No email is sent automatically — share the sign-in instructions after creating.">
           <form className="form-stack" onSubmit={invite}>
             <Field label="Full name" htmlFor="invite-name">
               <input id="invite-name" type="text" required value={inviteName} onChange={(event) => setInviteName(event.target.value)} />

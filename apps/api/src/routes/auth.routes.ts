@@ -14,6 +14,7 @@ import {
 import { Errors } from '../lib/errors.js';
 import { authenticate } from '../middleware/auth.js';
 import { runWithRlsContext } from '../db/rls-context.js';
+import { withScopedTx } from '../lib/scoped-sql.js';
 import { refreshLifetimeDays } from '../lib/session.js';
 
 const loginSchema = z.object({
@@ -134,40 +135,56 @@ export async function authRoutes(app: FastifyInstance) {
 
     const tokenHash = hashRefreshToken(rawToken);
 
-    const { newAccessToken, newRawRefreshToken } = await runWithRlsContext(
+    const { newAccessToken, newRawRefreshToken, refreshMaxAge } = await withScopedTx(
       { systemContext: 'AUTH' },
-      async () => {
-        const session = await db.query.refreshSessions.findFirst({
-          where: eq(refreshSessions.tokenHash, tokenHash),
-        });
+      async (tx) => {
+        const sRes = await tx.query<{
+          id: string;
+          user_id: string;
+          revoked_at: Date | null;
+          expires_at: Date;
+          client_type: string | null;
+          device_name: string | null;
+        }>(
+          `SELECT id, user_id, revoked_at, expires_at, client_type, device_name
+           FROM refresh_sessions WHERE token_hash = $1 FOR UPDATE`,
+          [tokenHash],
+        );
+        const session = sRes.rows[0];
 
-        if (!session || session.revokedAt || session.expiresAt < new Date()) {
-          // Replay or invalid: revoke all sessions if replay detected
-          if (session?.revokedAt) {
-            await db
-              .update(refreshSessions)
-              .set({ revokedAt: new Date() })
-              .where(eq(refreshSessions.userId, session.userId));
+        if (!session || session.revoked_at || new Date(session.expires_at) < new Date()) {
+          if (session?.revoked_at) {
+            await tx.query(`UPDATE refresh_sessions SET revoked_at = NOW() WHERE user_id = $1`, [
+              session.user_id,
+            ]);
           }
           throw Errors.unauthorized('Refresh token is invalid or expired');
         }
 
-        // Revoke old session
-        await db
-          .update(refreshSessions)
-          .set({ revokedAt: new Date() })
-          .where(eq(refreshSessions.id, session.id));
+        await tx.query(`UPDATE refresh_sessions SET revoked_at = NOW() WHERE id = $1`, [session.id]);
 
-        const user = await db.query.users.findFirst({
-          where: eq(users.id, session.userId),
-          with: { organization: true },
-        });
+        const uRes = await tx.query<{
+          id: string;
+          email: string;
+          first_name: string;
+          last_name: string;
+          role: string;
+          status: string;
+          organization_id: string | null;
+          org_status: string | null;
+        }>(
+          `SELECT u.id, u.email, u.first_name, u.last_name, u.role, u.status, u.organization_id, o.status AS org_status
+           FROM users u
+           LEFT JOIN organizations o ON o.id = u.organization_id
+           WHERE u.id = $1`,
+          [session.user_id],
+        );
+        const user = uRes.rows[0];
 
         if (!user || user.status !== 'ACTIVE') {
           throw Errors.unauthorized('User not found or inactive');
         }
-
-        if (user.organization && user.organization.status !== 'ACTIVE') {
+        if (user.org_status && user.org_status !== 'ACTIVE') {
           throw Errors.unauthorized('Organization is suspended or inactive');
         }
 
@@ -175,8 +192,8 @@ export async function authRoutes(app: FastifyInstance) {
           userId: user.id,
           email: user.email,
           role: user.role as UserRole,
-          organizationId: user.organizationId,
-          name: `${user.firstName} ${user.lastName}`,
+          organizationId: user.organization_id,
+          name: `${user.first_name} ${user.last_name}`,
         };
 
         const newAccessToken = await createAccessToken(tokenPayload);
@@ -184,22 +201,26 @@ export async function authRoutes(app: FastifyInstance) {
         const newTokenHash = hashRefreshToken(newRawRefreshToken);
 
         // Rotation keeps the device identity and lifetime of the original session.
-        const clientType = session.clientType === 'DESKTOP' ? 'DESKTOP' : 'WEB';
-        const newExpiresAt = new Date(Date.now() + refreshLifetimeDays(clientType) * 86_400_000);
+        const clientType = session.client_type === 'DESKTOP' ? 'DESKTOP' : 'WEB';
+        const lifetimeDays = refreshLifetimeDays(clientType);
+        const newExpiresAt = new Date(Date.now() + lifetimeDays * 86_400_000);
 
-        await db.insert(refreshSessions).values({
-          id: uuidv4(),
-          userId: user.id,
-          tokenHash: newTokenHash,
-          userAgent: request.headers['user-agent'] || null,
-          ipAddress: request.ip || null,
-          expiresAt: newExpiresAt,
-          clientType,
-          deviceName: session.deviceName,
-          lastUsedAt: new Date(),
-        });
+        await tx.query(
+          `INSERT INTO refresh_sessions (id, user_id, token_hash, user_agent, ip_address, expires_at, client_type, device_name, last_used_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
+          [
+            uuidv4(),
+            user.id,
+            newTokenHash,
+            request.headers['user-agent'] || null,
+            request.ip || null,
+            newExpiresAt,
+            clientType,
+            session.device_name,
+          ],
+        );
 
-        return { newAccessToken, newRawRefreshToken };
+        return { newAccessToken, newRawRefreshToken, refreshMaxAge: lifetimeDays * 86_400 };
       },
     );
 
@@ -216,7 +237,7 @@ export async function authRoutes(app: FastifyInstance) {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60,
+      maxAge: refreshMaxAge,
     });
 
     return reply.send({
