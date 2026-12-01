@@ -4,7 +4,7 @@ import { SupabaseLogin } from '../components/SupabaseLogin';
 import { SyncStatus } from '../components/SyncStatus';
 import { AssessmentView } from '../platform/AssessmentView';
 import { PlatformHome } from '../platform/PlatformHome';
-import { getSupabase, loadProfile, type StudentProfile } from '../lib/supabase-client';
+import { getSupabase, loadProfileDetailed, type StudentProfile } from '../lib/supabase-client';
 import { flushActivity, queueActivity, setActivityIdentity } from '../lib/activity-queue';
 import { getOfflineSync } from '../lib/offline-runtime';
 import { offlineConfig } from '../lib/offline-config';
@@ -37,25 +37,47 @@ export const OfflineApp: React.FC = () => {
       setLoading(false);
       return;
     }
-    // A stored session works offline: loadProfile needs the network, so when offline the
-    // profile cached locally at the last online sign-in is used (display only; the server
-    // still decides every permission when syncing).
     void (async () => {
       try {
-        const p = navigator.onLine ? await loadProfile() : null;
-        if (p && p.status === 'ACTIVE' && p.role === 'STUDENT') {
-          setProfile(p);
-          await setCursor(PROFILE_CURSOR, JSON.stringify(p)).catch(() => undefined);
-        } else if (!navigator.onLine) {
-          const { data } = await getSupabase().auth.getSession();
-          const u = data.session?.user;
-          const cached = JSON.parse(
-            (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
-          ) as StudentProfile | null;
-          if (u && cached?.id === u.id) setProfile(cached);
+        const sb = getSupabase();
+        const { data: sessionData } = await sb.auth.getSession();
+        const sessionUser = sessionData.session?.user;
+        const cached = JSON.parse(
+          (await getCursor(PROFILE_CURSOR).catch(() => null)) ?? 'null',
+        ) as StudentProfile | null;
+
+        if (!sessionUser) {
+          return;
         }
+        // Restore cached profile immediately if it matches the stored session so offline or slow
+        // startup never flashes the login screen or blocks access to downloaded courses.
+        if (cached?.id === sessionUser.id && cached.status === 'ACTIVE' && cached.role === 'STUDENT') {
+          setProfile(cached);
+        }
+
+        if (!navigator.onLine) {
+          return;
+        }
+
+        const res = await loadProfileDetailed(sb);
+        if (res.status === 'ok') {
+          if (res.profile.status === 'ACTIVE' && res.profile.role === 'STUDENT') {
+            setProfile(res.profile);
+            await setCursor(PROFILE_CURSOR, JSON.stringify(res.profile)).catch(() => undefined);
+          } else {
+            await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
+            await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+            setProfile(null);
+          }
+        } else if (res.status === 'invalid_session') {
+          // Server definitively rejected the session/account: sign out locally while keeping offline work.
+          await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
+          await sb.auth.signOut({ scope: 'local' }).catch(() => undefined);
+          setProfile(null);
+        }
+        // On transient_error (network, 429, 5xx), keep the cached signed-in profile.
       } catch {
-        /* signed out */
+        // Keep any restored cached profile on unexpected transient errors.
       } finally {
         setLoading(false);
       }
@@ -72,23 +94,42 @@ export const OfflineApp: React.FC = () => {
       queueActivity('session_ended', {}, { durationMs: Date.now() - sessionStart.current });
       void flushActivity();
     };
+    const refreshIfOnline = () => {
+      if (!navigator.onLine) return;
+      void getSupabase().auth.startAutoRefresh();
+      void getSupabase().auth.getSession().catch(() => undefined);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshIfOnline();
+    };
     window.addEventListener('beforeunload', end);
+    window.addEventListener('online', refreshIfOnline);
+    window.addEventListener('focus', refreshIfOnline);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('beforeunload', end);
+      window.removeEventListener('online', refreshIfOnline);
+      window.removeEventListener('focus', refreshIfOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
       stop();
     };
   }, [profile]);
 
   async function logout() {
+    const sync = getOfflineSync();
+    if (sync.pendingCount() > 0) {
+      const confirmed = window.confirm(
+        'You have unsynced work on this device. Signing out now will try to sync first, but if offline your unsynced work stays on this device. Sign out anyway?',
+      );
+      if (!confirmed) return;
+    }
     queueActivity('session_ended', {}, { durationMs: Date.now() - sessionStart.current });
-    await flushActivity();
-    await getOfflineSync()
-      .syncNow()
-      .catch(() => undefined);
+    await flushActivity().catch(() => undefined);
+    await sync.syncNow().catch(() => undefined);
     setActivityIdentity(null);
     await setCursor(PROFILE_CURSOR, 'null').catch(() => undefined);
     await getSupabase()
-      .auth.signOut()
+      .auth.signOut({ scope: 'local' })
       .catch(() => undefined);
     setProfile(null);
   }

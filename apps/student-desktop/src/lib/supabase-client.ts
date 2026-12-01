@@ -30,6 +30,12 @@ export function createKeychainStorage(backend?: {
           };
         })());
   let cache: Bag | null = null;
+  let ioQueue: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = ioQueue.then(fn, fn);
+    ioQueue = next.catch(() => undefined);
+    return next;
+  };
   const read = async (): Promise<Bag> => {
     if (cache) return cache;
     try {
@@ -47,12 +53,13 @@ export function createKeychainStorage(backend?: {
     else await io.save(JSON.stringify(bag));
   };
   return {
-    getItem: async (key) => (await read())[key] ?? null,
-    setItem: async (key, value) => write({ ...(await read()), [key]: value }),
-    removeItem: async (key) => {
-      const { [key]: _removed, ...rest } = await read();
-      await write(rest);
-    },
+    getItem: (key) => serialize(async () => (await read())[key] ?? null),
+    setItem: (key, value) => serialize(async () => write({ ...(await read()), [key]: value })),
+    removeItem: (key) =>
+      serialize(async () => {
+        const { [key]: _removed, ...rest } = await read();
+        await write(rest);
+      }),
   };
 }
 
@@ -63,7 +70,13 @@ export function getSupabase(): SupabaseClient {
   if (client) return client;
   const cfg = offlineConfig();
   client = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
-    auth: { storage: createKeychainStorage(), persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+    auth: {
+      storage: createKeychainStorage(),
+      storageKey: 'platform-student-auth',
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false,
+    },
   });
   return client;
 }
@@ -82,21 +95,51 @@ export interface StudentProfile {
   status: 'ACTIVE' | 'DISABLED';
 }
 
-export async function loadProfile(sb: SupabaseClient = getSupabase()): Promise<StudentProfile | null> {
-  const { data: auth } = await sb.auth.getUser();
-  if (!auth.user) return null;
+export type ProfileLoadResult =
+  | { status: 'ok'; profile: StudentProfile }
+  | { status: 'invalid_session'; reason: string }
+  | { status: 'transient_error'; reason: string };
+
+export async function loadProfileDetailed(sb: SupabaseClient = getSupabase()): Promise<ProfileLoadResult> {
+  const { data: auth, error: authErr } = await sb.auth.getUser();
+  if (authErr) {
+    const status = (authErr as { status?: number }).status ?? 0;
+    const msg = authErr.message || 'Authentication check failed';
+    if (status === 401 || status === 403 || /invalid|revoked|not found|expired|jwt/i.test(msg)) {
+      if (!/network|fetch|timeout|failed to fetch/i.test(msg) && status !== 0) {
+        return { status: 'invalid_session', reason: msg };
+      }
+    }
+    return { status: 'transient_error', reason: msg };
+  }
+  if (!auth.user) {
+    return { status: 'invalid_session', reason: 'No active user session' };
+  }
   const { data, error } = await sb
     .from('profiles')
     .select('id,email,full_name,role,organization_id,status')
     .eq('id', auth.user.id)
     .maybeSingle();
-  if (error || !data) return null;
+  if (error) {
+    return { status: 'transient_error', reason: error.message };
+  }
+  if (!data) {
+    return { status: 'invalid_session', reason: 'Profile not found' };
+  }
   return {
-    id: data.id,
-    email: data.email,
-    fullName: data.full_name,
-    role: data.role,
-    organizationId: data.organization_id,
-    status: data.status,
+    status: 'ok',
+    profile: {
+      id: data.id,
+      email: data.email,
+      fullName: data.full_name,
+      role: data.role,
+      organizationId: data.organization_id,
+      status: data.status,
+    },
   };
+}
+
+export async function loadProfile(sb: SupabaseClient = getSupabase()): Promise<StudentProfile | null> {
+  const res = await loadProfileDetailed(sb);
+  return res.status === 'ok' ? res.profile : null;
 }

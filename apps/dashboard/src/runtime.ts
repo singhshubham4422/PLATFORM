@@ -35,7 +35,12 @@ export async function createRuntime(env: DashboardEnv = import.meta.env): Promis
   if (!url || !anonKey) return { ok: false, reason: 'NOT_CONFIGURED' };
   const functionsUrl = env.VITE_FUNCTIONS_URL || `${url.replace(/\/$/, '')}/functions/v1`;
   const sb = createClient(url, anonKey, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+    auth: {
+      storageKey: 'platform-dashboard-auth',
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false,
+    },
   });
   return {
     ok: true,

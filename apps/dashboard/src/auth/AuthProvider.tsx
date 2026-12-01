@@ -29,7 +29,9 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
 
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
+    let retryTimer: number | undefined;
+
+    const restore = async (attempt = 0) => {
       try {
         if (!(await service.hasSession())) {
           if (!cancelled) setState('signed_out');
@@ -47,12 +49,23 @@ export function AuthProvider({ service, children }: { service: AuthService; chil
         }
         setProfile(loaded);
         setState('active');
-      } catch {
-        if (!cancelled) setState('signed_out');
+      } catch (err) {
+        if (cancelled) return;
+        const code = err instanceof Error && 'code' in err ? (err as { code?: string }).code : undefined;
+        if (code === 'PROFILE_TRANSIENT' || err instanceof TypeError) {
+          // Keep session on network/429/5xx; retry with exponential backoff + jitter.
+          const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 500);
+          retryTimer = window.setTimeout(() => void restore(attempt + 1), delay);
+          return;
+        }
+        setState('signed_out');
       }
-    })();
+    };
+
+    void restore(0);
     return () => {
       cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
   }, [service]);
 

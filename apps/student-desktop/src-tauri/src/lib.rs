@@ -541,38 +541,85 @@ const CREDENTIAL_USER: &str = "auth-session";
 const CREDENTIAL_CHUNK_CHARS: usize = 900;
 
 #[cfg(target_os = "windows")]
+static KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "windows")]
+fn parse_v2_header(val: &str) -> Option<(u64, usize)> {
+    let rest = val.strip_prefix("v2:")?;
+    let (gen_str, count_str) = rest.split_once(':')?;
+    let generation = gen_str.parse::<u64>().ok()?;
+    let count = count_str.parse::<usize>().ok()?;
+    Some((generation, count))
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_old_chunks(service: &str, user: &str, old_header: Option<&str>) {
+    let Some(header) = old_header else {
+        return;
+    };
+    if let Some((old_gen, old_count)) = parse_v2_header(header) {
+        for idx in 0..old_count {
+            if let Ok(part) = keyring::Entry::new(service, &format!("{user}:v2:{old_gen}:{idx}")) {
+                let _ = part.delete_credential();
+            }
+        }
+    } else if let Some(old_count) = header
+        .strip_prefix("chunks:")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        for idx in 0..old_count {
+            if let Ok(part) = keyring::Entry::new(service, &format!("{user}:{idx}")) {
+                let _ = part.delete_credential();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn store_session_in_keyring(service: &str, user: &str, session: &str) -> Result<(), String> {
     // Windows Credential Manager caps CredentialBlobSize at 2560 bytes (1280 UTF-16 chars).
-    // Split large Supabase session JSONs across numbered entries under the same service.
-    delete_session_from_keyring(service, user)?;
+    // Write new generation chunks BEFORE updating the header so a crash mid-write never loses
+    // the previous valid session.
+    let _guard = KEYRING_MUTEX
+        .lock()
+        .map_err(|_| "Credential store lock poisoned".to_string())?;
+    let header_entry = keyring::Entry::new(service, user)
+        .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
+    let old_header = header_entry.get_password().ok();
+    let next_gen = old_header
+        .as_deref()
+        .and_then(parse_v2_header)
+        .map(|(g, _)| g.wrapping_add(1))
+        .unwrap_or(1);
+
     let chars: Vec<char> = session.chars().collect();
-    if chars.len() <= CREDENTIAL_CHUNK_CHARS {
-        let entry = keyring::Entry::new(service, user)
-            .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-        return entry
-            .set_password(session)
-            .map_err(|error| format!("Could not store credentials securely: {error}"));
-    }
-    let chunks: Vec<String> = chars
-        .chunks(CREDENTIAL_CHUNK_CHARS)
-        .map(|c| c.iter().collect())
-        .collect();
+    let chunks: Vec<String> = if chars.is_empty() {
+        vec![String::new()]
+    } else {
+        chars
+            .chunks(CREDENTIAL_CHUNK_CHARS)
+            .map(|c| c.iter().collect())
+            .collect()
+    };
     for (idx, chunk) in chunks.iter().enumerate() {
-        let entry = keyring::Entry::new(service, &format!("{user}:{idx}"))
+        let entry = keyring::Entry::new(service, &format!("{user}:v2:{next_gen}:{idx}"))
             .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
         entry
             .set_password(chunk)
             .map_err(|error| format!("Could not store credentials securely: {error}"))?;
     }
-    let header = keyring::Entry::new(service, user)
-        .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
-    header
-        .set_password(&format!("chunks:{}", chunks.len()))
-        .map_err(|error| format!("Could not store credentials securely: {error}"))
+    header_entry
+        .set_password(&format!("v2:{next_gen}:{}", chunks.len()))
+        .map_err(|error| format!("Could not store credentials securely: {error}"))?;
+    cleanup_old_chunks(service, user, old_header.as_deref());
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>, String> {
+    let _guard = KEYRING_MUTEX
+        .lock()
+        .map_err(|_| "Credential store lock poisoned".to_string())?;
     let entry = keyring::Entry::new(service, user)
         .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
     let val = match entry.get_password() {
@@ -580,6 +627,19 @@ fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>
         Err(keyring::Error::NoEntry) => return Ok(None),
         Err(error) => return Err(format!("Could not read secure credentials: {error}")),
     };
+    if let Some((generation, count)) = parse_v2_header(&val) {
+        let mut out = String::new();
+        for idx in 0..count {
+            let part = keyring::Entry::new(service, &format!("{user}:v2:{generation}:{idx}"))
+                .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
+            match part.get_password() {
+                Ok(s) => out.push_str(&s),
+                Err(keyring::Error::NoEntry) => return Ok(None),
+                Err(error) => return Err(format!("Could not read secure credentials: {error}")),
+            }
+        }
+        return Ok(Some(out));
+    }
     let Some(count_str) = val.strip_prefix("chunks:") else {
         return Ok(Some(val));
     };
@@ -601,6 +661,9 @@ fn load_session_from_keyring(service: &str, user: &str) -> Result<Option<String>
 
 #[cfg(target_os = "windows")]
 fn delete_session_from_keyring(service: &str, user: &str) -> Result<(), String> {
+    let _guard = KEYRING_MUTEX
+        .lock()
+        .map_err(|_| "Credential store lock poisoned".to_string())?;
     let entry = keyring::Entry::new(service, user)
         .map_err(|error| format!("Windows Credential Manager unavailable: {error}"))?;
     let existing = entry.get_password().ok();
@@ -608,16 +671,7 @@ fn delete_session_from_keyring(service: &str, user: &str) -> Result<(), String> 
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(error) => return Err(format!("Could not remove secure credentials: {error}")),
     }
-    if let Some(count) = existing
-        .and_then(|v| v.strip_prefix("chunks:").map(str::to_owned))
-        .and_then(|n| n.parse::<usize>().ok())
-    {
-        for idx in 0..count {
-            if let Ok(part) = keyring::Entry::new(service, &format!("{user}:{idx}")) {
-                let _ = part.delete_credential();
-            }
-        }
-    }
+    cleanup_old_chunks(service, user, existing.as_deref());
     Ok(())
 }
 
