@@ -308,7 +308,7 @@ jobs:
             cp "$file" "dist-installers/${base// /.}"
           done < <(find apps/student-desktop/target/release/bundle -maxdepth 2 -type f \
             \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \))
-          (cd dist-installers && sha256sum *.exe *.msi *.dmg *.AppImage *.deb *.rpm > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd dist-installers && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           ls -la dist-installers
           test -n "$(ls dist-installers)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
