@@ -106,6 +106,9 @@ jobs:
         working-directory: apps/student-desktop
         shell: bash
         run: |
+          # A restored cargo cache can hold bundles from older versions; keep verification and
+          # the collector to this build only.
+          rm -rf target/release/bundle
           if [ "${RUNNER_OS}" = "Linux" ]; then
             # Scoped to the build process tree; LD_LIBRARY_PATH is not written into app metadata.
             LD_LIBRARY_PATH="$PWD/src-tauri/runtimes/java/lib:$PWD/src-tauri/runtimes/java/lib/server:$PWD/src-tauri/runtimes/python/lib:${LD_LIBRARY_PATH:-}" pnpm tauri build
