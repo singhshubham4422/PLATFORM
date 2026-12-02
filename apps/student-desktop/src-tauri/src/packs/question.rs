@@ -173,8 +173,10 @@ pub fn prepare_question(
         .as_array()
         .ok_or("INVALID_MANIFEST")?
         .iter()
-        .map(test_case)
+        .enumerate()
+        .map(|(i, t)| test_case(t, i))
         .collect::<Result<Vec<_>, _>>()?;
+    let visible_count = tests.len();
     if mode == Mode::Submit {
         let hpath = qmeta["hiddenTestsPath"]
             .as_str()
@@ -189,8 +191,8 @@ pub fn prepare_question(
             (None, false) if hpath.ends_with(".hidden.json") => {
                 let hidden: serde_json::Value =
                     serde_json::from_slice(bytes).map_err(|_| "INVALID_MANIFEST")?;
-                for t in hidden["tests"].as_array().into_iter().flatten() {
-                    let mut c = test_case(t)?;
+                for (i, t) in hidden["tests"].as_array().into_iter().flatten().enumerate() {
+                    let mut c = test_case(t, visible_count + i)?;
                     c.hidden = true;
                     tests.push(c)
                 }
@@ -273,9 +275,15 @@ fn persist(
         Err(e) => Err(e),
     }
 }
-fn test_case(t: &serde_json::Value) -> Result<TestCase, String> {
+pub(super) fn test_case(t: &serde_json::Value, index: usize) -> Result<TestCase, String> {
+    // The pack format does not require per-test ids (imported question banks omit them), so
+    // derive a stable id from the test's position instead of rejecting the whole run.
+    let id = t["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("t{index}"));
     Ok(TestCase {
-        id: t["id"].as_str().ok_or("INVALID_MANIFEST")?.into(),
+        id,
         input: t["input"].as_str().unwrap_or("").into(),
         expected_output: Some(
             t["expectedOutput"]
